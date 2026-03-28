@@ -1,0 +1,8 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "rustc": true,
+        "npx vite": true,
+        "npm install": true,
+        "npx tsc": true
+    }
+}

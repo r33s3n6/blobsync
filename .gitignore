@@ -1,0 +1,10 @@
+/target
+data/
+client-data/
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+webui/dist/
+client-webui/dist/
+/run

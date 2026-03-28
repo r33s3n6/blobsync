@@ -1,0 +1,422 @@
+use chrono::Utc;
+use domain::{BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+// ---- 辅助转换 ----
+
+fn uuid_from_blob(data: Vec<u8>) -> anyhow::Result<Uuid> {
+    let bytes: [u8; 16] = data
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid UUID BLOB length"))?;
+    Ok(Uuid::from_bytes(bytes))
+}
+
+fn ts_millis(dt: chrono::DateTime<Utc>) -> i64 {
+    dt.timestamp_millis()
+}
+
+fn ts_from(millis: i64) -> chrono::DateTime<Utc> {
+    chrono::DateTime::from_timestamp_millis(millis).unwrap_or_else(|| Utc::now())
+}
+
+// ---- 客户端节点行（含同步扩展） ----
+
+#[derive(sqlx::FromRow)]
+struct ClientNodeRow {
+    id: Vec<u8>,
+    parent_id: Option<Vec<u8>>,
+    name: String,
+    node_type: i32,
+    blob_id: Option<Vec<u8>>,
+    sort_order: i32,
+    remark: Option<String>,
+    tags: String,
+    rating: Option<i32>,
+    version: i64,
+    deleted: bool,
+    created_at: i64,
+    updated_at: i64,
+    sync_status: i32,
+    pin_level: i32,
+}
+
+/// API 返回的客户端节点视图
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientNode {
+    #[serde(flatten)]
+    pub node: Node,
+    pub sync_status: SyncStatus,
+    /// content_tier 由 blobs.has_* 动态推断，由内存树填充
+    pub content_tier: CacheTier,
+    pub pin_level: CacheTier,
+    /// 计算后的有效 pin 级别（继承父级），由内存树填充
+    pub effective_pin: CacheTier,
+    /// pin 要求是否已满足（文件：content_tier >= effective_pin；文件夹：所有子文件满足）
+    pub pin_satisfied: bool,
+    pub has_thumbnail: bool,
+    pub cover_blob_id: Option<BlobId>,
+}
+
+impl ClientNodeRow {
+    fn into_node(self) -> anyhow::Result<Node> {
+        Ok(Node {
+            id: NodeId(uuid_from_blob(self.id)?),
+            parent_id: self.parent_id.map(uuid_from_blob).transpose()?.map(NodeId),
+            name: self.name,
+            node_type: match self.node_type {
+                0 => NodeType::Folder,
+                1 => NodeType::File,
+                v => anyhow::bail!("unknown node_type: {v}"),
+            },
+            blob_id: self.blob_id.map(uuid_from_blob).transpose()?.map(BlobId),
+            sort_order: SortOrder::from_i32(self.sort_order),
+            remark: self.remark,
+            tags: serde_json::from_str(&self.tags).unwrap_or_default(),
+            rating: self.rating,
+            version: self.version,
+            deleted: self.deleted,
+            created_at: ts_from(self.created_at),
+            updated_at: ts_from(self.updated_at),
+        })
+    }
+
+    fn into_client_node(self) -> anyhow::Result<ClientNode> {
+        let ss = SyncStatus::from_i32(self.sync_status);
+        let pl = CacheTier::from_i32(self.pin_level);
+        let node = self.into_node()?;
+        Ok(ClientNode {
+            node,
+            sync_status: ss,
+            content_tier: CacheTier::None, // 由内存树 enrich 时从 blob 缓存状态推断
+            pin_level: pl,
+            effective_pin: CacheTier::None, // 由内存树 enrich 时填充
+            pin_satisfied: false,
+            has_thumbnail: false,
+            cover_blob_id: None,
+        })
+    }
+}
+
+// ---- 查询 ----
+
+pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<ClientNode>> {
+    let rows = sqlx::query_as::<_, ClientNodeRow>("SELECT * FROM nodes WHERE deleted = 0")
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+pub async fn list_roots(pool: &SqlitePool) -> anyhow::Result<Vec<ClientNode>> {
+    let rows = sqlx::query_as::<_, ClientNodeRow>(
+        "SELECT * FROM nodes WHERE parent_id IS NULL AND deleted = 0 ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+pub async fn list_children(
+    pool: &SqlitePool,
+    parent_id: NodeId,
+) -> anyhow::Result<Vec<ClientNode>> {
+    let rows = sqlx::query_as::<_, ClientNodeRow>(
+        "SELECT * FROM nodes WHERE parent_id = ? AND deleted = 0",
+    )
+    .bind(parent_id.0.as_bytes().as_slice())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+pub async fn get_by_id(pool: &SqlitePool, id: NodeId) -> anyhow::Result<Option<ClientNode>> {
+    let row =
+        sqlx::query_as::<_, ClientNodeRow>("SELECT * FROM nodes WHERE id = ? AND deleted = 0")
+            .bind(id.0.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await?;
+    row.map(|r| r.into_client_node()).transpose()
+}
+
+/// 插入节点（本地创建或从服务端同步）
+pub async fn insert(pool: &SqlitePool, node: &Node, sync_status: SyncStatus) -> anyhow::Result<()> {
+    // 本地导入时 pin_level=Full，其余为 None（继承父级）
+    let pin_level = if node.blob_id.is_some() && sync_status == SyncStatus::LocalOnly {
+        CacheTier::Full as i32
+    } else {
+        CacheTier::None as i32
+    };
+
+    let parent_bytes: Option<Vec<u8>> = node.parent_id.map(|p| p.0.into_bytes().to_vec());
+    let blob_bytes: Option<Vec<u8>> = node.blob_id.map(|b| b.0.into_bytes().to_vec());
+
+    sqlx::query(
+        "INSERT INTO nodes (id, parent_id, name, node_type, blob_id, sort_order,
+         remark, tags, rating, version, deleted, created_at, updated_at,
+         sync_status, pin_level)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+    )
+    .bind(node.id.0.as_bytes().as_slice())
+    .bind(parent_bytes.as_deref())
+    .bind(&node.name)
+    .bind(node.node_type as i32)
+    .bind(blob_bytes.as_deref())
+    .bind(node.sort_order as i32)
+    .bind(&node.remark)
+    .bind(serde_json::to_string(&node.tags)?)
+    .bind(node.rating)
+    .bind(node.version)
+    .bind(ts_millis(node.created_at))
+    .bind(ts_millis(node.updated_at))
+    .bind(sync_status as i32)
+    .bind(pin_level)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 更新节点元数据（rating/tags/remark/sort_order/name），触发 version+1
+pub struct NodeUpdate {
+    pub name: Option<String>,
+    pub remark: Option<Option<String>>,
+    pub tags: Option<Vec<String>>,
+    pub rating: Option<Option<i32>>,
+    pub sort_order: Option<SortOrder>,
+}
+
+pub async fn update_metadata(
+    pool: &SqlitePool,
+    id: NodeId,
+    upd: &NodeUpdate,
+    mark_modified: bool,
+) -> anyhow::Result<Option<ClientNode>> {
+    let existing =
+        sqlx::query_as::<_, ClientNodeRow>("SELECT * FROM nodes WHERE id = ? AND deleted = 0")
+            .bind(id.0.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await?;
+
+    let Some(row) = existing else {
+        return Ok(None);
+    };
+
+    let name = upd.name.as_deref().unwrap_or(&row.name);
+    let remark = match &upd.remark {
+        Some(r) => r.as_deref(),
+        None => row.remark.as_deref(),
+    };
+    let tags = match &upd.tags {
+        Some(t) => serde_json::to_string(t)?,
+        None => row.tags.clone(),
+    };
+    let rating = match &upd.rating {
+        Some(r) => *r,
+        None => row.rating,
+    };
+    let sort_order = upd.sort_order.map(|s| s as i32).unwrap_or(row.sort_order);
+    let now = ts_millis(Utc::now());
+    let new_version = row.version + 1;
+    let new_sync = if mark_modified && row.sync_status != SyncStatus::LocalOnly as i32 {
+        SyncStatus::Modified as i32
+    } else {
+        row.sync_status
+    };
+
+    sqlx::query(
+        "UPDATE nodes SET name = ?, remark = ?, tags = ?, rating = ?, sort_order = ?,
+         version = ?, updated_at = ?, sync_status = ? WHERE id = ?",
+    )
+    .bind(name)
+    .bind(remark)
+    .bind(&tags)
+    .bind(rating)
+    .bind(sort_order)
+    .bind(new_version)
+    .bind(now)
+    .bind(new_sync)
+    .bind(id.0.as_bytes().as_slice())
+    .execute(pool)
+    .await?;
+
+    get_by_id(pool, id).await
+}
+
+pub async fn move_node(
+    pool: &SqlitePool,
+    id: NodeId,
+    new_parent: Option<NodeId>,
+) -> anyhow::Result<()> {
+    let now = ts_millis(Utc::now());
+    let parent_bytes: Option<Vec<u8>> = new_parent.map(|p| p.0.into_bytes().to_vec());
+    sqlx::query("UPDATE nodes SET parent_id = ?, updated_at = ?, sync_status = CASE WHEN sync_status = 1 THEN 1 ELSE 2 END WHERE id = ? AND deleted = 0")
+        .bind(parent_bytes.as_deref())
+        .bind(now)
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<u64> {
+    let now = ts_millis(Utc::now());
+    let result = sqlx::query(
+        "WITH RECURSIVE tree AS (
+             SELECT id FROM nodes WHERE id = ?
+             UNION ALL
+             SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id
+         )
+         UPDATE nodes SET deleted = 1, updated_at = ?,
+           sync_status = CASE WHEN sync_status = 1 THEN 1 ELSE 3 END
+         WHERE id IN (SELECT id FROM tree) AND deleted = 0",
+    )
+    .bind(id.0.as_bytes().as_slice())
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// 搜索节点
+pub struct SearchFilter {
+    pub q: Option<String>,
+    pub min_rating: Option<i32>,
+    pub has_rating: Option<bool>,
+    pub tags: Vec<String>,
+}
+
+pub async fn search(pool: &SqlitePool, filter: &SearchFilter) -> anyhow::Result<Vec<ClientNode>> {
+    let mut sql = String::from("SELECT * FROM nodes WHERE deleted = 0");
+    let mut binds: Vec<String> = Vec::new();
+
+    if let Some(q) = &filter.q {
+        sql.push_str(" AND (name LIKE ? OR remark LIKE ?)");
+        let pat = format!("%{q}%");
+        binds.push(pat.clone());
+        binds.push(pat);
+    }
+    if let Some(min) = filter.min_rating {
+        sql.push_str(" AND rating >= ?");
+        binds.push(min.to_string());
+    }
+    if let Some(true) = filter.has_rating {
+        sql.push_str(" AND rating IS NOT NULL");
+    }
+    for tag in &filter.tags {
+        sql.push_str(" AND tags LIKE ?");
+        binds.push(format!("%\"{tag}\"%"));
+    }
+    sql.push_str(" ORDER BY updated_at DESC LIMIT 200");
+
+    let mut query = sqlx::query_as::<_, ClientNodeRow>(&sql);
+    for b in &binds {
+        query = query.bind(b);
+    }
+    let rows = query.fetch_all(pool).await?;
+    rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+/// 批量 upsert（bootstrap/增量同步用）
+/// 服务端数据覆盖本地，但保留 Synced/LocalOnly/Modified 节点的处理逻辑：
+/// - Synced(0): 正常更新
+/// - LocalOnly(1)/Modified(2)/PendingDelete(3): 跳过，等 push 完成后再拉取
+/// 注意：对于 deleted 节点，需要无条件更新（服务端删除优先级最高）
+pub async fn upsert_from_server(pool: &SqlitePool, node: &Node) -> anyhow::Result<()> {
+    let parent_bytes: Option<Vec<u8>> = node.parent_id.map(|p| p.0.into_bytes().to_vec());
+    let blob_bytes: Option<Vec<u8>> = node.blob_id.map(|b| b.0.into_bytes().to_vec());
+
+    sqlx::query(
+        "INSERT INTO nodes (id, parent_id, name, node_type, blob_id, sort_order,
+         remark, tags, rating, version, deleted, created_at, updated_at,
+         sync_status, pin_level)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_id = excluded.parent_id,
+           name = excluded.name,
+           node_type = excluded.node_type,
+           blob_id = excluded.blob_id,
+           sort_order = excluded.sort_order,
+           remark = excluded.remark,
+           tags = excluded.tags,
+           rating = excluded.rating,
+           version = excluded.version,
+           deleted = excluded.deleted,
+           updated_at = excluded.updated_at,
+           sync_status = 0
+         WHERE nodes.sync_status IN (0, 1, 2, 3)
+           AND (nodes.sync_status = 0 OR excluded.version > nodes.version OR excluded.deleted = 1)",
+    )
+    .bind(node.id.0.as_bytes().as_slice())
+    .bind(parent_bytes.as_deref())
+    .bind(&node.name)
+    .bind(node.node_type as i32)
+    .bind(blob_bytes.as_deref())
+    .bind(node.sort_order as i32)
+    .bind(&node.remark)
+    .bind(serde_json::to_string(&node.tags)?)
+    .bind(node.rating)
+    .bind(node.version)
+    .bind(node.deleted as i32)
+    .bind(ts_millis(node.created_at))
+    .bind(ts_millis(node.updated_at))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 查询所有不同的 tag
+pub async fn list_all_tags(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT tags FROM nodes WHERE deleted = 0 AND tags != '[]'")
+            .fetch_all(pool)
+            .await?;
+
+    let mut all_tags = std::collections::BTreeSet::new();
+    for (tags_json,) in rows {
+        if let Ok(tags) = serde_json::from_str::<Vec<String>>(&tags_json) {
+            all_tags.extend(tags);
+        }
+    }
+    Ok(all_tags.into_iter().collect())
+}
+
+/// 查找文件夹封面
+pub async fn find_cover_blob_id(
+    pool: &SqlitePool,
+    folder_id: NodeId,
+) -> anyhow::Result<Option<BlobId>> {
+    let row: Option<(Option<Vec<u8>>,)> = sqlx::query_as(
+        "SELECT n.blob_id FROM nodes n
+         LEFT JOIN blobs b ON b.id = n.blob_id
+         WHERE n.parent_id = ? AND n.deleted = 0 AND n.node_type = 1
+           AND b.mime LIKE 'image/%'
+         ORDER BY n.name ASC LIMIT 1",
+    )
+    .bind(folder_id.0.as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some((Some(blob),)) => Ok(Some(BlobId(uuid_from_blob(blob)?))),
+        _ => Ok(None),
+    }
+}
+
+/// 更新 pin 级别（文件夹和文件均可设置）
+pub async fn set_pin_level(pool: &SqlitePool, id: NodeId, level: CacheTier) -> anyhow::Result<()> {
+    sqlx::query("UPDATE nodes SET pin_level = ? WHERE id = ? AND deleted = 0")
+        .bind(level as i32)
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// push 成功后，将节点标记为 Synced（包括 deleted 节点）
+pub async fn set_sync_status(pool: &SqlitePool, id: NodeId) -> anyhow::Result<()> {
+    sqlx::query("UPDATE nodes SET sync_status = 0 WHERE id = ?")
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}

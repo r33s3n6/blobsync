@@ -8,6 +8,9 @@ agents 的职责不是机械照着需求实现，或重复 docs 里的设计，�
 - 不要为了“最小改动”写临时补丁。发现问题是结构性的，就应该调整结构，而不是继续堆补丁。
 - 不要重复 `docs/design.md` 和 `docs/architecture.md` 的内容。本文件只约束工程判断和实现习惯。
 - 涉及架构、边界、状态机、同步语义、恢复逻辑的变化，必须同步更新文档。
+- 要考虑网络性能，不能认为网络足够快，足够稳定，因为同步环境可能很复杂。
+- 各类测试、模块，不能太大，最好不要超过300行。较大的模块，在修改时最好拆分
+- 不要向后兼容，我们没有历史代码需要维护，我们是全新项目，必要时全盘重写都可以
 
 ## 常见错误
 - 添加很多 adhoc helper，只服务局部 case，结果把真正的模块职责掩盖掉。
@@ -36,3 +39,22 @@ agents 的职责不是机械照着需求实现，或重复 docs 里的设计，�
 
 ## 文档
 及时更新architecture文档，简洁清晰，不废话。
+
+## 典型 Bug 教训
+
+### incremental_pull 遗漏 blob 元数据
+
+**现象**：客户端 B 通过增量同步看到了节点（文件），但访问缩略图或下载原文件时报 "blob 元数据缺失"。
+
+**根本原因**：`incremental_pull` 中有一个未实现的 TODO——只同步了节点，没有携带 blob 元数据。`bootstrap`（全量同步）是完整的，而测试只经过了 bootstrap 路径，没有真正测试 incremental_pull 路径。
+
+**测试遗漏原因**：
+- `NodeSnapshot` 只含 name/parent/rating，不含 blob_id，即使 blob 丢失快照比较也不会发现
+- 测试在 sync 后从未验证 blob 的可达性（没有尝试实际查找/使用 blob 数据）
+- 随机测试的 `generate_ops` 中没有"服务端上传文件"这个操作，server-side 写文件 + client incremental_pull 的路径从未被随机测试覆盖
+
+**防范规则**：
+- `NodeSnapshot` 必须包含 `blob_id`。snapshot 比较后，还要调用 `verify_blobs_complete` 检查每个有 `blob_id` 的节点在客户端 `blobs` 表中有记录
+- 同步测试必须分别覆盖 bootstrap 路径和 incremental_pull 路径，不能用"bootstrap 过了就代表增量同步也对"
+- TODO 不允许留在核心同步数据流上；必须在同一次改动中补充一个会失败的测试来"锁死"该疏漏路径
+- 随机测试的操作集合 (`generate_ops`) 应覆盖所有数据来源：客户端导入、服务端直接写入（含 blob）、多方交替写入等

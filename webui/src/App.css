@@ -1,0 +1,440 @@
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+:root {
+    --bg: #1a1a2e;
+    --surface: #16213e;
+    --surface2: #0f3460;
+    --accent: #e94560;
+    --text: #eee;
+    --text-dim: #999;
+    --border: #333;
+    --radius: 8px;
+}
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+    height: 100dvh;
+}
+
+#root {
+    height: 100%;
+}
+
+/* ---- Layout ---- */
+
+.app {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+}
+
+.toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.toolbar input[type="text"] {
+    flex: 1;
+    padding: 6px 12px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font-size: 14px;
+    outline: none;
+}
+
+.toolbar input[type="text"]:focus {
+    border-color: var(--accent);
+}
+
+.toolbar button,
+.btn {
+    padding: 6px 14px;
+    background: var(--surface2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    cursor: pointer;
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.toolbar button:hover,
+.btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.btn-danger {
+    background: #d32f2f;
+    border-color: #d32f2f;
+}
+
+.btn-danger:hover {
+    background: #b71c1c;
+}
+
+/* ---- Breadcrumb ---- */
+
+.breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 16px;
+    font-size: 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    overflow-x: auto;
+}
+
+.breadcrumb span {
+    color: var(--text-dim);
+    cursor: pointer;
+}
+
+.breadcrumb span:hover {
+    color: var(--accent);
+}
+
+.breadcrumb span.current {
+    color: var(--text);
+    cursor: default;
+}
+
+.breadcrumb .sep {
+    color: var(--text-dim);
+    cursor: default;
+}
+
+/* ---- Grid ---- */
+
+.content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 12px;
+}
+
+.card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 0.15s;
+    position: relative;
+}
+
+.card:hover {
+    border-color: var(--accent);
+}
+
+.card-thumb {
+    width: 100%;
+    aspect-ratio: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    overflow: hidden;
+}
+
+.card-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+.card-thumb .folder-icon {
+    font-size: 48px;
+    opacity: 0.5;
+}
+
+.card-info {
+    padding: 6px 8px;
+}
+
+.card-name {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.card-meta {
+    font-size: 11px;
+    color: var(--text-dim);
+    display: flex;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.card .rating-badge {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    background: rgba(0, 0, 0, 0.7);
+    color: #ffd700;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+}
+
+/* ---- Image Viewer ---- */
+
+.viewer-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.95);
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+}
+
+.viewer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    background: rgba(0, 0, 0, 0.8);
+    z-index: 2;
+}
+
+.viewer-header .title {
+    font-size: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.viewer-header .page-info {
+    color: var(--text-dim);
+    font-size: 13px;
+}
+
+.viewer-body {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+}
+
+.viewer-body img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    user-select: none;
+}
+
+.viewer-nav {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 80px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 32px;
+    color: rgba(255, 255, 255, 0.3);
+    transition: color 0.15s;
+    z-index: 1;
+    user-select: none;
+}
+
+.viewer-nav:hover {
+    color: rgba(255, 255, 255, 0.8);
+}
+
+.viewer-nav.prev {
+    left: 0;
+}
+
+.viewer-nav.next {
+    right: 0;
+}
+
+.viewer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 10px 16px;
+    background: rgba(0, 0, 0, 0.8);
+    z-index: 2;
+}
+
+/* ---- Rating Stars ---- */
+
+.stars {
+    display: inline-flex;
+    gap: 2px;
+}
+
+.stars .star {
+    cursor: pointer;
+    font-size: 20px;
+    color: #555;
+    transition: color 0.1s;
+    user-select: none;
+}
+
+.stars .star.active {
+    color: #ffd700;
+}
+
+.stars .star:hover {
+    color: #ffec8b;
+}
+
+/* ---- Metadata Panel ---- */
+
+.meta-panel {
+    position: fixed;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 320px;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    padding: 16px;
+    overflow-y: auto;
+}
+
+.meta-panel h3 {
+    font-size: 16px;
+    margin-bottom: 12px;
+}
+
+.meta-panel label {
+    font-size: 12px;
+    color: var(--text-dim);
+    margin-bottom: 4px;
+    display: block;
+}
+
+.meta-panel input,
+.meta-panel textarea,
+.meta-panel select {
+    width: 100%;
+    padding: 6px 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font-size: 14px;
+    margin-bottom: 12px;
+    outline: none;
+}
+
+.meta-panel input:focus,
+.meta-panel textarea:focus {
+    border-color: var(--accent);
+}
+
+.meta-panel textarea {
+    min-height: 60px;
+    resize: vertical;
+}
+
+.meta-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+/* ---- Empty State ---- */
+
+.empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 200px;
+    color: var(--text-dim);
+    font-size: 14px;
+}
+
+/* ---- Dialog ---- */
+
+.dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.dialog {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+    min-width: 320px;
+    max-width: 90vw;
+}
+
+.dialog h3 {
+    margin-bottom: 16px;
+}
+
+.dialog input {
+    width: 100%;
+    padding: 8px 12px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    font-size: 14px;
+    margin-bottom: 16px;
+    outline: none;
+}
+
+.dialog-buttons {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+/* ---- Scroll View (for image viewer scroll mode) ---- */
+
+.scroll-viewer {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 0;
+    gap: 8px;
+}
+
+.scroll-viewer img {
+    max-width: 100%;
+    width: auto;
+}
