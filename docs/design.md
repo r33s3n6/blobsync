@@ -10,15 +10,16 @@
 
 ## 2. 问题定义
 
-目标是构建一个面向图片为主的数据集的多端同步系统。其关键特征是：
+目标是构建一个面向图片为主的数据集的多端同步系统，以及文件查看浏览等，类似于画集查看器。其关键特征是：
 
 - 云端需要持久保存数据
 - 客户端不希望全量同步文件内容
 - 目录树和文件索引应能快速可见
 - 文件内容通常稳定，metadata 更容易变化
+- 一些固有元数据应该直接保存在数据库中，例如remark, tags, rating
 - 目录整体移动比单文件移动更常见
 - 服务端可能需要提供 resample 版本
-- 第一优先级平台是 iOS，未来可能扩展到 Web
+- 第一优先级平台是webui/ios, 由于ios开发周期长，先实现webui,考虑到ios app可以使用web渲染，所以需要考虑webui和ios的兼容性，最好能一套代码到处使用
 
 因此，这不是一个“把整个文件系统镜像到每个端”的问题，而更像：
 
@@ -376,6 +377,70 @@ Rust 适合承载：
 
 但不要为了未来 Web 端，提前把 native runtime 抽象得过重。
 
+
+## 14 模块划分建议
+注意以下模块划分只是初步设计，不需要严格遵守，因为有的时候划分的太细反而不方便，可以合并成一个crate反而更舒服
+
+### 14.1 `domain_core`
+包含：
+
+- entity types
+- ids
+- attrs
+- protocol models
+- validation
+- serialization
+
+不包含：
+
+- SQLite
+- HTTP client/server
+- 本地文件系统访问
+
+### 14.2 `sync_engine`
+包含：
+
+- bootstrap apply
+- incremental apply
+- pending ops planning / replay
+- conflict detection
+- state transition rules
+
+它应依赖抽象接口，不直接依赖具体平台 runtime。
+
+
+### 14.3 `native_runtime`
+包含：
+
+- SQLite adapter
+- local file cache
+- background tasks
+- HTTP transport
+
+另外，由于ios开发比较麻烦，我们初期实现一个native_runtime后，实现一个client webui，这样可以快速调试，并且，web也可以嵌入ios中
+
+### 14.4 webui
+需要支持以下内容
+- 对文件夹、文件，打remark, rating, tags
+- 移动、重命名、删除文件
+- 新建文件夹
+- 对于文件夹，支持选择排序方式并持久化（length first, dictionary, remark, rating)
+- 文件夹显示封面, 以内部排序方式的第一张图片作为封面
+- 视频播放
+- 图片浏览，要求支持两种浏览方式，分页和滚动，分页是左右一次翻一页，滚动时上下无限滚动，并且支持从中间开始，即点第十张图片则从第十张的地方开始，可以上下滑。
+- 图片浏览时，支持动态rating和删除，并在适当位置标注顺序，例如第n/m页
+- 支持导入文件夹，压缩包
+- 支持搜索文件夹、tag(最好能列出所有)、remark、或搜索所有带星级的，并且搜索结果支持排序，例如按照创建时间、星级等
+- 同步支持：
+    - 默认不同步，可以标记某个文件夹总是同步
+    - 本地导入的文件夹默认保存在本地，原始图片
+    - 云端同步的文件夹默认同步选项是缩略图，
+    - 允许调整文件夹同步策略（缩略图/原图）（总是在本地/按需/不同步）
+
+注意这些内容不一定要直接全部实现在web层，很多可以放在native runtime，因为大概率其他端也需要复刻所有逻辑。
+
+
+
 ---
 
 ## 14. 第一阶段实现优先级
@@ -389,7 +454,7 @@ Rust 适合承载：
 5. 实现 pending ops replay
 6. 实现 upload-plan 与 blob 传输
 7. 实现冷/热同步状态机
-8. 最后接 iOS UI
+8. webui
 
 ---
 
