@@ -1,10 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ClientEnv, TestEnv, create_client, setup};
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder};
+use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
 use rand::prelude::*;
-
-// ---- 随机操作定义 ----
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -41,10 +39,10 @@ impl TestHarness {
         let c0 = create_client().await;
         let c1 = create_client().await;
 
-        client::sync::bootstrap(&c0.pool, &c0.cache, &c0.tree, &server_url)
+        client::sync::bootstrap(&c0.pool, &c0.cache, &c0.tree, &server_url, &c0.broadcaster)
             .await
             .unwrap();
-        client::sync::bootstrap(&c1.pool, &c1.cache, &c1.tree, &server_url)
+        client::sync::bootstrap(&c1.pool, &c1.cache, &c1.tree, &server_url, &c1.broadcaster)
             .await
             .unwrap();
 
@@ -134,9 +132,12 @@ impl TestHarness {
             Some(folders[self.rng.gen_range(0..folders.len())].node.id)
         };
 
-        client::import::import_directory(&c.pool, &c.cache, import_dir.path(), parent_id)
-            .await
-            .unwrap();
+        client::import::import_directory(
+            &c.pool, &c.cache, &c.tree, &c.broadcaster,
+            import_dir.path(), parent_id,
+        )
+        .await
+        .unwrap();
     }
 
     pub async fn client_update_rating(&mut self, client_idx: usize) {
@@ -227,7 +228,6 @@ impl TestHarness {
         let blob_store =
             server::blob_store::BlobStore::new(self._env._server_dir.path().join("blobs"));
 
-        // 用随机内容确保 content_hash 唯一，避免与其他测试数据冲突
         let content = format!("srv_file_{}_{}", self.round, self.rng.next_u64()).into_bytes();
         let (hash, _) = blob_store.store(&content).await.unwrap();
 
@@ -237,6 +237,8 @@ impl TestHarness {
             size_bytes: content.len() as i64,
             mime: "text/plain".to_string(),
             ext: "txt".to_string(),
+            thumbnail_status: VariantStatus::None,
+            resampled_status: VariantStatus::None,
             created_at: chrono::Utc::now(),
         };
         server::db::blobs::insert(&self.server_pool, &blob)
@@ -412,9 +414,12 @@ impl TestHarness {
 
     pub async fn sync_all(&self) {
         for c in &self.clients {
-            client::sync::full_sync(&c.env.pool, &c.env.cache, &c.env.tree, &self.server_url)
-                .await
-                .unwrap();
+            client::sync::full_sync(
+                &c.env.pool, &c.env.cache, &c.env.tree,
+                &self.server_url, &c.env.broadcaster,
+            )
+            .await
+            .unwrap();
         }
     }
 
@@ -455,7 +460,6 @@ impl TestHarness {
     }
 
     /// 验证每个客户端所有文件节点的 blob 元数据完整性
-    /// 节点有 blob_id 但 blobs 表中没有对应记录，说明 incremental_pull 路径有问题
     pub async fn verify_blobs_complete(&self) {
         for (i, c) in self.clients.iter().enumerate() {
             let all = client::db::nodes::list_all(&c.env.pool).await.unwrap();

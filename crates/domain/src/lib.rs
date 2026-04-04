@@ -9,12 +9,10 @@ pub use sync::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// 节点 ID，基于 UUID v7
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NodeId(pub Uuid);
 
-/// Blob ID，基于 UUID v7
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BlobId(pub Uuid);

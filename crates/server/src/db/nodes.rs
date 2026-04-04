@@ -20,7 +20,6 @@ fn ts_from(millis: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(millis).unwrap_or_else(|| Utc::now())
 }
 
-/// 变更类型
 const CHANGE_CREATE: i32 = 0;
 const CHANGE_UPDATE: i32 = 1;
 const CHANGE_DELETE: i32 = 2;
@@ -122,6 +121,17 @@ pub async fn get_by_id(pool: &SqlitePool, id: NodeId) -> anyhow::Result<Option<N
     row.map(|r| r.into_node()).transpose()
 }
 
+pub async fn get_by_id_including_deleted(
+    pool: &SqlitePool,
+    id: NodeId,
+) -> anyhow::Result<Option<Node>> {
+    let row = sqlx::query_as::<_, NodeRow>("SELECT * FROM nodes WHERE id = ?")
+        .bind(id.0.as_bytes().as_slice())
+        .fetch_optional(pool)
+        .await?;
+    row.map(|r| r.into_node()).transpose()
+}
+
 pub async fn insert(pool: &SqlitePool, node: &Node) -> anyhow::Result<()> {
     let now = ts_millis(Utc::now());
     let tags_json = serde_json::to_string(&node.tags)?;
@@ -149,6 +159,17 @@ pub async fn insert(pool: &SqlitePool, node: &Node) -> anyhow::Result<()> {
 
     log_change(pool, node.id, CHANGE_CREATE, 1).await?;
     Ok(())
+}
+
+// ---- 更新 ----
+
+#[derive(serde::Deserialize)]
+pub struct NodeUpdate {
+    pub name: Option<String>,
+    pub sort_order: Option<SortOrder>,
+    pub remark: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub rating: Option<i32>,
 }
 
 pub async fn update_metadata(
@@ -228,7 +249,6 @@ pub async fn move_node(
 pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<bool> {
     let now = ts_millis(Utc::now());
 
-    // 先查询所有将被删除的节点 ID（含自身和所有后代）
     let descendant_rows: Vec<(Vec<u8>,)> = sqlx::query_as(
         "WITH RECURSIVE descendants(nid) AS ( \
              SELECT id FROM nodes WHERE id = ? AND deleted = 0 \
@@ -245,7 +265,6 @@ pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<bool> 
         return Ok(false);
     }
 
-    // 批量标记删除
     let result = sqlx::query(
         "WITH RECURSIVE descendants(id) AS ( \
              SELECT id FROM nodes WHERE id = ? \
@@ -260,7 +279,6 @@ pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<bool> 
     .execute(pool)
     .await?;
 
-    // 为每个被删除的节点记录 change_log，确保客户端增量拉取能感知
     if result.rows_affected() > 0 {
         for (id_bytes,) in &descendant_rows {
             let nid = NodeId(uuid::Uuid::from_slice(id_bytes)?);
@@ -268,17 +286,6 @@ pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<bool> 
         }
     }
     Ok(true)
-}
-
-// ---- API 请求结构 ----
-
-#[derive(serde::Deserialize)]
-pub struct NodeUpdate {
-    pub name: Option<String>,
-    pub sort_order: Option<SortOrder>,
-    pub remark: Option<String>,
-    pub tags: Option<Vec<String>>,
-    pub rating: Option<i32>,
 }
 
 // ---- 搜索 ----
@@ -343,14 +350,13 @@ pub async fn search(pool: &SqlitePool, filter: &SearchFilter) -> anyhow::Result<
         .map(|r| r.into_node())
         .collect::<Result<_, _>>()?;
 
-    // 应用客户端排序
     match filter.sort.as_deref() {
         Some("name_asc") => domain::sort_nodes(&mut nodes, SortOrder::NameAsc),
         Some("name_desc") => domain::sort_nodes(&mut nodes, SortOrder::NameDesc),
         Some("rating_desc") => domain::sort_nodes(&mut nodes, SortOrder::RatingDesc),
         Some("created_asc") => domain::sort_nodes(&mut nodes, SortOrder::CreatedAtAsc),
         Some("created_desc") => domain::sort_nodes(&mut nodes, SortOrder::CreatedAtDesc),
-        _ => {} // 默认按 updated_at DESC（SQL 已排好）
+        _ => {}
     }
 
     Ok(nodes)
@@ -358,7 +364,6 @@ pub async fn search(pool: &SqlitePool, filter: &SearchFilter) -> anyhow::Result<
 
 // ---- 增量同步 ----
 
-/// change_log 条目
 pub struct ChangeEntry {
     pub seq: i64,
     pub node_id: NodeId,
@@ -396,15 +401,4 @@ pub async fn latest_seq(pool: &SqlitePool) -> anyhow::Result<i64> {
         .fetch_optional(pool)
         .await?;
     Ok(row.and_then(|(v,)| Some(v)).unwrap_or(0))
-}
-
-pub async fn get_by_id_including_deleted(
-    pool: &SqlitePool,
-    id: NodeId,
-) -> anyhow::Result<Option<Node>> {
-    let row = sqlx::query_as::<_, NodeRow>("SELECT * FROM nodes WHERE id = ?")
-        .bind(id.0.as_bytes().as_slice())
-        .fetch_optional(pool)
-        .await?;
-    row.map(|r| r.into_node()).transpose()
 }

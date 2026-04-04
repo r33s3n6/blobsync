@@ -9,13 +9,11 @@ use crate::cache::BlobCache;
 use crate::db;
 use crate::sync;
 use crate::tree::NodeTree;
+use crate::ws::{BlobCacheTier, Broadcaster, WsEvent};
 
-/// Pin 下载进度状态（跨线程共享）
 #[derive(Clone)]
 pub struct PinDownloadState {
-    /// 当前待下载的文件数量
     pub pending: Arc<AtomicI64>,
-    /// 是否正在运行下载任务
     pub active: Arc<AtomicBool>,
 }
 
@@ -36,30 +34,26 @@ impl PinDownloadState {
     }
 }
 
-/// 启动后台 pin 下载循环。
-/// 周期性扫描内存树中 pin 不满足的文件，逐个下载。
-/// 网络失败时自动退避重试。
 pub fn spawn_pin_download_loop(
     pool: SqlitePool,
     cache: BlobCache,
     tree: NodeTree,
     server_url: Option<String>,
     state: PinDownloadState,
+    broadcaster: Broadcaster,
 ) {
     tokio::spawn(async move {
-        // 启动延迟，等待初始化完成
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut backoff = Duration::from_secs(5);
         let max_backoff = Duration::from_secs(120);
 
         loop {
             let Some(ref url) = server_url else {
-                // 未配置服务端，不执行下载
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
             };
 
-            let unsatisfied = tree.list_pin_unsatisfied();
+            let unsatisfied = tree.list_pin_unsatisfied(&cache);
             state
                 .pending
                 .store(unsatisfied.len() as i64, Ordering::Relaxed);
@@ -71,6 +65,10 @@ pub fn spawn_pin_download_loop(
             }
 
             state.active.store(true, Ordering::Relaxed);
+            broadcaster.send(WsEvent::PinProgress {
+                pending: unsatisfied.len() as i64,
+                active: true,
+            });
             let mut had_error = false;
 
             for (node_id, blob_id, target_tier, current_tier) in &unsatisfied {
@@ -79,6 +77,7 @@ pub fn spawn_pin_download_loop(
                     &cache,
                     &tree,
                     url,
+                    &broadcaster,
                     *node_id,
                     *blob_id,
                     *target_tier,
@@ -87,40 +86,46 @@ pub fn spawn_pin_download_loop(
                 .await
                 {
                     Ok(()) => {
-                        // 成功，更新 pending 计数
                         state.pending.fetch_sub(1, Ordering::Relaxed);
                         backoff = Duration::from_secs(5);
                     }
                     Err(e) => {
                         tracing::warn!("pin 下载失败 node={}, blob={}: {e}", node_id, blob_id);
                         had_error = true;
-                        break; // 网络错误时中断当前批次，等待重试
+                        break;
                     }
                 }
             }
 
             if had_error {
                 state.active.store(false, Ordering::Relaxed);
+                broadcaster.send(WsEvent::PinProgress {
+                    pending: state.pending_count(),
+                    active: false,
+                });
                 tracing::info!("pin 下载遇到错误，{:.0}s 后重试", backoff.as_secs_f64());
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(max_backoff);
             } else {
-                // 全部完成，短暂等待后再次扫描
+                broadcaster.send(WsEvent::PinProgress {
+                    pending: 0,
+                    active: false,
+                });
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
     });
 }
 
-/// 触发一次立即扫描下载（设置 pin 后调用）
 pub async fn trigger_pin_download(
     pool: &SqlitePool,
     cache: &BlobCache,
     tree: &NodeTree,
     server_url: &str,
     state: &PinDownloadState,
+    broadcaster: &Broadcaster,
 ) {
-    let unsatisfied = tree.list_pin_unsatisfied();
+    let unsatisfied = tree.list_pin_unsatisfied(cache);
     state
         .pending
         .store(unsatisfied.len() as i64, Ordering::Relaxed);
@@ -130,6 +135,10 @@ pub async fn trigger_pin_download(
     }
 
     state.active.store(true, Ordering::Relaxed);
+    broadcaster.send(WsEvent::PinProgress {
+        pending: unsatisfied.len() as i64,
+        active: true,
+    });
 
     for (node_id, blob_id, target_tier, current_tier) in &unsatisfied {
         match download_to_tier(
@@ -137,6 +146,7 @@ pub async fn trigger_pin_download(
             cache,
             tree,
             server_url,
+            broadcaster,
             *node_id,
             *blob_id,
             *target_tier,
@@ -155,14 +165,18 @@ pub async fn trigger_pin_download(
     }
 
     state.active.store(false, Ordering::Relaxed);
+    broadcaster.send(WsEvent::PinProgress {
+        pending: state.pending_count(),
+        active: false,
+    });
 }
 
-/// 将指定 blob 下载到目标层级
 async fn download_to_tier(
     pool: &SqlitePool,
     cache: &BlobCache,
-    tree: &NodeTree,
+    _tree: &NodeTree,
     server_url: &str,
+    broadcaster: &Broadcaster,
     _node_id: NodeId,
     blob_id: BlobId,
     target: CacheTier,
@@ -172,45 +186,46 @@ async fn download_to_tier(
         .await?
         .ok_or_else(|| anyhow::anyhow!("blob 元数据缺失: {}", blob_id))?;
 
-    // 按目标层级下载；resampled 仅对图片有效
+    tracing::info!(
+        blob_id = %blob_id,
+        mime = %blob.mime,
+        resampled_status = ?blob.resampled_status,
+        target = ?target,
+        current = ?current,
+        "开始 pin 下载"
+    );
+
     match target {
         CacheTier::Resampled if current < CacheTier::Resampled => {
             if blob.mime.starts_with("image/") {
-                sync::download_resampled(pool, cache, server_url, &blob).await?;
+                sync::download_resampled(cache, server_url, &blob).await?;
             } else {
-                // 非图片无法 resample，降级为原始文件
-                sync::download_original(pool, cache, server_url, &blob).await?;
-            }
-            // 更新内存树 blob info
-            if let Ok(Some(info)) = db::blobs::get_cache_info(pool, blob_id).await {
-                let blob_info = crate::tree::BlobInfo {
-                    mime: blob.mime.clone(),
-                    has_original: info.has_original,
-                    has_resampled: info.has_resampled,
-                    has_thumbnail: info.has_thumbnail,
-                };
-                tree.update_blob_info(blob_id, blob_info);
+                sync::download_original(cache, server_url, &blob).await?;
             }
         }
         CacheTier::Full => {
-            // Full 需要先下载 resampled（仅图片），再下载 original
             if current < CacheTier::Resampled && blob.mime.starts_with("image/") {
-                let _ = sync::download_resampled(pool, cache, server_url, &blob).await;
+                // 先尝试 resampled，失败不阻断 original 下载
+                if let Err(e) = sync::download_resampled(cache, server_url, &blob).await {
+                    tracing::warn!(blob_id = %blob_id, "resampled 下载失败（继续下载原图）: {e}");
+                }
             }
-            sync::download_original(pool, cache, server_url, &blob).await?;
-            // 更新内存树 blob info
-            if let Ok(Some(info)) = db::blobs::get_cache_info(pool, blob_id).await {
-                let blob_info = crate::tree::BlobInfo {
-                    mime: blob.mime.clone(),
-                    has_original: info.has_original,
-                    has_resampled: info.has_resampled,
-                    has_thumbnail: info.has_thumbnail,
-                };
-                tree.update_blob_info(blob_id, blob_info);
-            }
+            sync::download_original(cache, server_url, &blob).await?;
         }
         _ => {}
     }
+
+    let tier = cache.content_tier(&blob.content_hash);
+    let cache_tier = match tier {
+        CacheTier::None => BlobCacheTier::Thumbnail, // 不应该到这里，但安全回退
+        CacheTier::Resampled => BlobCacheTier::Resampled,
+        CacheTier::Full => BlobCacheTier::Full,
+    };
+    tracing::info!(blob_id = %blob_id, achieved_tier = ?tier, "pin 下载完成");
+    broadcaster.send(WsEvent::BlobCached {
+        blob_id: blob_id.to_string(),
+        tier: cache_tier,
+    });
 
     Ok(())
 }

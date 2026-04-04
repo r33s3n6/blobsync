@@ -6,6 +6,8 @@ use domain::{Node, NodeType, SortOrder};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+use client::ws::Broadcaster;
+
 /// 集成测试共享环境：包含一个真实服务端和一个客户端
 pub struct TestEnv {
     pub server_url: String,
@@ -13,6 +15,7 @@ pub struct TestEnv {
     pub client_pool: sqlx::SqlitePool,
     pub client_cache: client::cache::BlobCache,
     pub client_tree: client::tree::NodeTree,
+    pub broadcaster: Broadcaster,
     pub _server_dir: TempDir,
     pub _client_dir: TempDir,
 }
@@ -22,6 +25,7 @@ pub struct ClientEnv {
     pub pool: sqlx::SqlitePool,
     pub cache: client::cache::BlobCache,
     pub tree: client::tree::NodeTree,
+    pub broadcaster: Broadcaster,
     pub _dir: TempDir,
 }
 
@@ -71,6 +75,7 @@ pub async fn setup() -> TestEnv {
         client_pool,
         client_cache: cache,
         client_tree: client::tree::NodeTree::new(),
+        broadcaster: Broadcaster::new(),
         _server_dir: server_dir,
         _client_dir: client_dir,
     }
@@ -90,6 +95,7 @@ pub async fn create_client() -> ClientEnv {
         pool,
         cache,
         tree: client::tree::NodeTree::new(),
+        broadcaster: Broadcaster::new(),
         _dir: dir,
     }
 }

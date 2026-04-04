@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import type { NodeId, SortOrder, SyncSummary } from '../types';
 import { api } from '../api';
 
@@ -14,11 +14,14 @@ interface ToolbarProps {
     searchMode: boolean;
     onExitSearch: () => void;
     folderId: NodeId | null;
-    onRefresh: () => void;
+    onRefresh?: () => void;
+    onImportDone: (msg: string) => void;
     sortOrder: SortOrder;
     onSortChange: (sort: SortOrder) => void;
-    statusTick: number;
-    onSyncDone: (msg: string) => void;
+    // 由 App.tsx 管理，WS 驱动实时更新
+    syncStatus: SyncSummary | null;
+    wsConnected: boolean;
+    onSyncDone: (msg: string, status?: SyncSummary) => void;
 }
 
 export function Toolbar({
@@ -29,37 +32,19 @@ export function Toolbar({
     onExitSearch,
     folderId,
     onRefresh,
+    onImportDone,
     sortOrder,
     onSortChange,
-    statusTick,
+    syncStatus,
+    wsConnected,
     onSyncDone,
 }: ToolbarProps) {
     const [query, setQuery] = useState('');
     const [minRating, setMinRating] = useState<number | null>(null);
     const [showImport, setShowImport] = useState(false);
     const [importPath, setImportPath] = useState('');
-    const [syncStatus, setSyncStatus] = useState<SyncSummary | null>(null);
     const [showTags, setShowTags] = useState(false);
     const [allTags, setAllTags] = useState<string[]>([]);
-
-    useEffect(() => {
-        api.syncStatus().then(setSyncStatus).catch(() => { });
-    }, [folderId, statusTick]);
-
-    // 当有活跃的 pin 下载时，定时刷新状态
-    useEffect(() => {
-        if (!syncStatus?.pin_downloading && !(syncStatus && syncStatus.pin_downloads_pending > 0)) return;
-        const timer = setInterval(() => {
-            api.syncStatus().then((s) => {
-                setSyncStatus(s);
-                // 下载完成时触发刷新
-                if (!s.pin_downloading && s.pin_downloads_pending === 0) {
-                    onRefresh();
-                }
-            }).catch(() => { });
-        }, 2000);
-        return () => clearInterval(timer);
-    }, [syncStatus?.pin_downloading, syncStatus?.pin_downloads_pending, onRefresh]);
 
     const handleSearch = () => {
         if (query.trim() || minRating !== null) {
@@ -96,33 +81,30 @@ export function Toolbar({
         if (!importPath.trim()) return;
         try {
             const result = await api.importDir(importPath.trim(), folderId ?? undefined);
-            alert(`导入成功：${result.imported} 个文件`);
             setShowImport(false);
             setImportPath('');
-            onRefresh();
-            refreshStatus();
-        } catch (e: any) {
-            alert(`导入失败：${e.message}`);
+            onImportDone(`导入成功：${result.imported} 个文件`);
+        } catch (e: unknown) {
+            const msg = e instanceof Error ? e.message : String(e);
+            alert(`导入失败：${msg}`);
         }
     };
 
     const handleSync = async () => {
         try {
             const result = await api.triggerSync();
-            setSyncStatus(result);
             const parts: string[] = [];
             if (result.synced_nodes > 0) parts.push(`同步 ${result.synced_nodes} 个节点`);
             if (result.synced_blobs > 0) parts.push(`${result.synced_blobs} 个 blob`);
             if (result.pending_ops > 0) parts.push(`${result.pending_ops} 个待推送`);
-            onSyncDone(parts.length > 0 ? `同步完成：${parts.join('，')}` : '同步完成，无新变更');
-        } catch (e: any) {
-            onSyncDone(`同步失败：${e.message}`);
+            onSyncDone(
+                parts.length > 0 ? `同步完成：${parts.join('，')}` : '同步完成，无新变更',
+                result,
+            );
+        } catch (e: unknown) {
+            const msg = e instanceof Error ? e.message : String(e);
+            onSyncDone(`同步失败：${msg}`);
         }
-    };
-
-    // 刷新同步状态（供外部调用，如删除/修改后）
-    const refreshStatus = () => {
-        api.syncStatus().then(setSyncStatus).catch(() => { });
     };
 
     const loadTags = async () => {
@@ -219,7 +201,7 @@ export function Toolbar({
                     <option value="RatingDesc">评分 ↓</option>
                 </select>
 
-                {/* 操作按钮 */}
+                {/* 操作按钮 + 状态 */}
                 <div className="flex items-center gap-2">
                     <button
                         onClick={() => setShowImport(!showImport)}
@@ -233,34 +215,41 @@ export function Toolbar({
                     >
                         同步
                     </button>
-                    {syncStatus && (
-                        <span className="flex items-center gap-1.5 text-xs">
-                            <span
-                                className={syncStatus.server_connected ? 'text-green-400' : 'text-red-400'}
-                                title={syncStatus.server_connected ? '已连接服务端' : '服务端离线'}
-                            >
-                                ●
-                            </span>
-                            {syncStatus.pending_ops > 0 && (
-                                <span className="text-amber-400" title="待同步的本地修改数">
-                                    {syncStatus.pending_ops} 待推送
-                                </span>
-                            )}
-                            {syncStatus.remote_pending !== 0 && (
-                                <span className="text-blue-400" title="服务端有未拉取的变更">
-                                    {syncStatus.remote_pending === -1
-                                        ? '需初始同步'
-                                        : `${syncStatus.remote_pending} 待拉取`}
-                                </span>
-                            )}
-                            {syncStatus.pin_downloads_pending > 0 && (
-                                <span className="text-purple-400" title="Pin 下载进度">
-                                    {syncStatus.pin_downloading ? '⟳ ' : ''}
-                                    {syncStatus.pin_downloads_pending} 待下载
-                                </span>
-                            )}
+
+                    {/* 连接状态 + 同步摘要 */}
+                    <span className="flex items-center gap-1.5 text-xs">
+                        {/* WS 连接状态 */}
+                        <span
+                            className={wsConnected ? 'text-green-400' : 'text-red-400'}
+                            title={wsConnected ? '实时连接正常' : 'WebSocket 断开'}
+                        >
+                            ●
                         </span>
-                    )}
+                        {/* 服务端连接（来自 syncStatus）*/}
+                        {syncStatus && !syncStatus.server_connected && (
+                            <span className="text-red-400" title="服务端离线">
+                                服务端离线
+                            </span>
+                        )}
+                        {syncStatus && syncStatus.pending_ops > 0 && (
+                            <span className="text-amber-400" title="待同步的本地修改数">
+                                {syncStatus.pending_ops} 待推送
+                            </span>
+                        )}
+                        {syncStatus && syncStatus.remote_pending !== 0 && (
+                            <span className="text-blue-400" title="服务端有未拉取的变更">
+                                {syncStatus.remote_pending === -1
+                                    ? '需初始同步'
+                                    : `${syncStatus.remote_pending} 待拉取`}
+                            </span>
+                        )}
+                        {syncStatus && syncStatus.pin_downloads_pending > 0 && (
+                            <span className="text-purple-400" title="Pin 下载进度">
+                                {syncStatus.pin_downloading ? '⟳ ' : ''}
+                                {syncStatus.pin_downloads_pending} 待下载
+                            </span>
+                        )}
+                    </span>
                 </div>
             </div>
 

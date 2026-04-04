@@ -7,23 +7,19 @@ use crate::db;
 use crate::error::AppResult;
 use crate::AppState;
 
-/// 客户端推送的单个操作
 #[derive(Debug, Deserialize)]
 pub struct PushOp {
     pub op_id: String,
     pub entity_id: String,
-    /// 0=create, 1=update, 2=delete, 3=move
     pub op_type: i32,
     pub payload: serde_json::Value,
     pub base_version: Option<i64>,
 }
 
-/// 单个操作的处理结果
 #[derive(Debug, Serialize)]
 pub struct PushResult {
     pub op_id: String,
     pub ok: bool,
-    /// 冲突时返回服务端当前版本
     pub conflict_version: Option<i64>,
     pub error: Option<String>,
 }
@@ -38,7 +34,6 @@ pub struct PushResponse {
     pub results: Vec<PushResult>,
 }
 
-/// 处理客户端推送的操作列表
 pub async fn push_operations(
     State(state): State<AppState>,
     Json(req): Json<PushRequest>,
@@ -87,7 +82,7 @@ async fn apply_create(
     node_id: NodeId,
     payload: &serde_json::Value,
 ) -> anyhow::Result<PushResult> {
-    // 检查是否已存在（幂等）
+    // 幂等
     if db::nodes::get_by_id(&state.db, node_id).await?.is_some() {
         return Ok(PushResult {
             op_id: op_id.to_string(),
@@ -128,7 +123,6 @@ async fn apply_update(
         }
     };
 
-    // 版本冲突检测
     if let Some(base) = base_version {
         if current.version != base {
             return Ok(PushResult {

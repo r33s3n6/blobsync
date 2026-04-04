@@ -10,7 +10,6 @@ pub enum NodeType {
     File = 1,
 }
 
-/// 文件夹内子节点的排序方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum SortOrder {
@@ -51,9 +50,7 @@ pub struct Node {
     pub parent_id: Option<NodeId>,
     pub name: String,
     pub node_type: NodeType,
-    /// 文件引用的 blob（仅 File 有值）
     pub blob_id: Option<BlobId>,
-    /// 文件夹的子节点排序方式
     pub sort_order: SortOrder,
     pub remark: Option<String>,
     pub tags: Vec<String>,
@@ -68,6 +65,7 @@ pub struct Node {
 /// 按指定排序方式对节点列表排序，文件夹始终排在前面
 pub fn sort_nodes(nodes: &mut [Node], sort: SortOrder) {
     nodes.sort_by(|a, b| {
+        // 文件夹在前
         let type_ord = (a.node_type as i32).cmp(&(b.node_type as i32));
         if type_ord != std::cmp::Ordering::Equal {
             return type_ord;
@@ -84,6 +82,7 @@ pub fn sort_nodes(nodes: &mut [Node], sort: SortOrder) {
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             }
             SortOrder::SizeAsc | SortOrder::SizeDesc => {
+                // 文件大小排序需要 blob 信息，退化为按名称
                 a.name.to_lowercase().cmp(&b.name.to_lowercase())
             }
         }

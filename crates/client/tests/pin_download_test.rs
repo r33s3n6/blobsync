@@ -1,9 +1,7 @@
 mod common;
 
-use common::{create_server_folder, setup, TestEnv};
-use domain::{
-    Blob, BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus,
-};
+use common::{TestEnv, create_server_folder, setup};
+use domain::{Blob, BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, VariantStatus};
 
 /// 在服务端创建带 blob 的文件节点（含 resampled 和原始文件）
 async fn create_server_file_with_blob(
@@ -15,13 +13,11 @@ async fn create_server_file_with_blob(
     let blob_store = server::blob_store::BlobStore::new(env._server_dir.path().join("blobs"));
     let (hash, _storage_key) = blob_store.store(content).await.unwrap();
 
-    // 生成变体并按推导 key 存储（key 由 content_hash 确定，无需写 DB）
     let content_vec = content.to_vec();
-    let hash_c = hash.clone();
     let (resampled_data, thumb_data) = tokio::task::spawn_blocking(move || {
         (
-            server::blob_store::variants::generate_resampled(&content_vec).ok().flatten(),
-            server::blob_store::variants::generate_thumbnail(&content_vec).ok().flatten(),
+            media::generate_resampled(&content_vec).ok().flatten(),
+            media::generate_thumbnail(&content_vec).ok().flatten(),
         )
     })
     .await
@@ -36,7 +32,6 @@ async fn create_server_file_with_blob(
         let key = format!("_thumb/{}/{}/{}.webp", &h[..2], &h[2..4], h);
         blob_store.store_with_key(&key, d).await.unwrap();
     }
-    drop(hash_c);
 
     let mime = mime_guess::from_path(name)
         .first_or_octet_stream()
@@ -46,12 +41,25 @@ async fn create_server_file_with_blob(
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    let thumb_status = if thumb_data.is_some() {
+        VariantStatus::Done
+    } else {
+        VariantStatus::initial_thumbnail(&mime)
+    };
+    let resampled_status = if resampled_data.is_some() {
+        VariantStatus::Done
+    } else {
+        VariantStatus::initial_resampled(&mime)
+    };
+
     let blob = Blob {
         id: BlobId::new(),
         content_hash: hash,
         size_bytes: content.len() as i64,
         mime,
         ext,
+        thumbnail_status: thumb_status,
+        resampled_status,
         created_at: chrono::Utc::now(),
     };
     server::db::blobs::insert(&env.server_pool, &blob)
@@ -81,8 +89,7 @@ async fn create_server_file_with_blob(
     (node, blob)
 }
 
-/// 生成简单的 PNG 图片数据（用于测试 resampled 生成）
-/// seed 参数确保每次生成不同内容（避免 content_hash 冲突）
+/// 生成测试图片
 fn make_test_image(width: u32, height: u32, seed: u8) -> Vec<u8> {
     use image::{ImageFormat, RgbImage};
     let img = RgbImage::from_fn(width, height, |x, y| {
@@ -99,27 +106,40 @@ fn make_test_image(width: u32, height: u32, seed: u8) -> Vec<u8> {
 }
 
 /// 辅助：bootstrap 客户端
-async fn bootstrap(env: &TestEnv) {
+async fn do_bootstrap(env: &TestEnv) {
     client::sync::bootstrap(
         &env.client_pool,
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
 }
 
 /// 辅助：incremental_pull
-async fn pull(env: &TestEnv) {
+async fn do_pull(env: &TestEnv) {
     client::sync::incremental_pull(
         &env.client_pool,
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
+}
+
+/// 辅助：重新加载内存树
+async fn reload_tree(env: &TestEnv) {
+    let nodes = client::db::nodes::list_all(&env.client_pool)
+        .await
+        .unwrap_or_default();
+    let blobs = client::db::blobs::list_all_for_tree(&env.client_pool)
+        .await
+        .unwrap_or_default();
+    env.client_tree.load(nodes, blobs);
 }
 
 // ---- effective_pin 继承测试 ----
@@ -130,16 +150,13 @@ async fn test_effective_pin_inherits_from_parent() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "Photos", None).await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, _) =
-        create_server_file_with_blob(&env, "a.png", Some(folder.id), &img).await;
+    let (file_node, _) = create_server_file_with_blob(&env, "a.png", Some(folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 设置文件夹 pin_level = Resampled
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
-    // 重新加载内存树
     reload_tree(&env).await;
 
     let ep = env.client_tree.effective_pin_level(file_node.id);
@@ -152,12 +169,10 @@ async fn test_effective_pin_self_overrides_parent() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "Photos", None).await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, _) =
-        create_server_file_with_blob(&env, "b.png", Some(folder.id), &img).await;
+    let (file_node, _) = create_server_file_with_blob(&env, "b.png", Some(folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 文件夹 pin = Resampled，文件 pin = Full
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
@@ -182,9 +197,8 @@ async fn test_effective_pin_deep_nesting() {
     let (file_node, _) =
         create_server_file_with_blob(&env, "deep.png", Some(child_folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 祖父 = Full, 父 = None (继承), 子文件夹 = None (继承)
     client::db::nodes::set_pin_level(&env.client_pool, grandparent.id, CacheTier::Full)
         .await
         .unwrap();
@@ -196,7 +210,6 @@ async fn test_effective_pin_deep_nesting() {
         "深层嵌套应能继承祖父级 pin"
     );
 
-    // 父 = Resampled，覆盖祖父
     client::db::nodes::set_pin_level(&env.client_pool, parent.id, CacheTier::Resampled)
         .await
         .unwrap();
@@ -214,10 +227,9 @@ async fn test_effective_pin_deep_nesting() {
 async fn test_effective_pin_root_none() {
     let env = setup().await;
     let img = make_test_image(100, 100, 0);
-    let (file_node, _) =
-        create_server_file_with_blob(&env, "root_file.png", None, &img).await;
+    let (file_node, _) = create_server_file_with_blob(&env, "root_file.png", None, &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     assert_eq!(
         env.client_tree.effective_pin_level(file_node.id),
@@ -240,18 +252,16 @@ async fn test_list_pin_unsatisfied_basic() {
     let (file2, _) =
         create_server_file_with_blob(&env, "no_need.png", Some(folder.id), &img2).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 文件夹 pin = Resampled
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied();
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
     assert_eq!(unsatisfied.len(), 2, "两个文件都应不满足 pin 要求");
 
-    // 验证结果包含正确的 node_id
     let ids: Vec<NodeId> = unsatisfied.iter().map(|(id, _, _, _)| *id).collect();
     assert!(ids.contains(&file1.id));
     assert!(ids.contains(&file2.id));
@@ -262,21 +272,29 @@ async fn test_list_pin_unsatisfied_basic() {
 async fn test_list_pin_unsatisfied_already_satisfied() {
     let env = setup().await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
-        create_server_file_with_blob(&env, "satisfied.png", None, &img).await;
+    let (file_node, blob) = create_server_file_with_blob(&env, "satisfied.png", None, &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 模拟 blob 已下载（content_tier = Full 由 has_original 推断）
-    client::db::blobs::mark_has_original(&env.client_pool, blob.id)
+    // 模拟 blob 原始文件已下载
+    let orig_data = std::fs::read(
+        env._server_dir
+            .path()
+            .join("blobs")
+            .join(domain::hash_to_path(&blob.content_hash)),
+    )
+    .unwrap();
+    env.client_cache
+        .store_blob_downloaded(&orig_data, &blob.content_hash)
         .await
         .unwrap();
+
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied();
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
     assert!(
         unsatisfied.is_empty(),
         "content_tier >= pin_level 时不应出现在 unsatisfied 列表"
@@ -291,18 +309,16 @@ async fn test_pin_download_resampled() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "DL", None).await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
+    let (_file_node, blob) =
         create_server_file_with_blob(&env, "dl_me.png", Some(folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 设置 pin = Resampled
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    // 触发下载
     let pin_state = client::pin_download::PinDownloadState::new();
     client::pin_download::trigger_pin_download(
         &env.client_pool,
@@ -310,18 +326,10 @@ async fn test_pin_download_resampled() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
-    // 验证 content_tier 已更新（由 tree 推断自 blobs.has_resampled）
-    let cn = env.client_tree.get_by_id(file_node.id).unwrap();
-    assert_eq!(
-        cn.content_tier,
-        CacheTier::Resampled,
-        "下载后 content_tier 应为 Resampled"
-    );
-
-    // 验证 resampled 缓存存在
     assert!(
         env.client_cache.has_resampled(&blob.content_hash),
         "resampled 文件应存在于缓存中"
@@ -333,12 +341,10 @@ async fn test_pin_download_resampled() {
 async fn test_pin_download_full() {
     let env = setup().await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
-        create_server_file_with_blob(&env, "full_dl.png", None, &img).await;
+    let (file_node, blob) = create_server_file_with_blob(&env, "full_dl.png", None, &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // pin = Full
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Full)
         .await
         .unwrap();
@@ -351,11 +357,10 @@ async fn test_pin_download_full() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
-    let cn = env.client_tree.get_by_id(file_node.id).unwrap();
-    assert_eq!(cn.content_tier, CacheTier::Full);
     assert!(env.client_cache.has_blob(&blob.content_hash));
 }
 
@@ -365,13 +370,11 @@ async fn test_folder_pin_downloads_children() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "Batch", None).await;
     let img1 = make_test_image(2000, 1500, 3);
-    let (f1, _) =
-        create_server_file_with_blob(&env, "c1.png", Some(folder.id), &img1).await;
+    let (_f1, b1) = create_server_file_with_blob(&env, "c1.png", Some(folder.id), &img1).await;
     let img2 = make_test_image(2000, 1500, 4);
-    let (f2, _) =
-        create_server_file_with_blob(&env, "c2.png", Some(folder.id), &img2).await;
+    let (_f2, b2) = create_server_file_with_blob(&env, "c2.png", Some(folder.id), &img2).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
@@ -385,13 +388,12 @@ async fn test_folder_pin_downloads_children() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
-    let cn1 = env.client_tree.get_by_id(f1.id).unwrap();
-    let cn2 = env.client_tree.get_by_id(f2.id).unwrap();
-    assert_eq!(cn1.content_tier, CacheTier::Resampled);
-    assert_eq!(cn2.content_tier, CacheTier::Resampled);
+    assert!(env.client_cache.has_resampled(&b1.content_hash));
+    assert!(env.client_cache.has_resampled(&b2.content_hash));
 }
 
 // ---- 移动场景 ----
@@ -406,25 +408,25 @@ async fn test_move_file_into_pinned_folder() {
     let (file_node, _) =
         create_server_file_with_blob(&env, "movable.png", Some(unpinned.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 设置 pinned 文件夹 pin = Resampled
     client::db::nodes::set_pin_level(&env.client_pool, pinned.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    // 此时文件在 unpinned 下，不应 unsatisfied
-    let unsatisfied = env.client_tree.list_pin_unsatisfied();
-    assert!(unsatisfied.is_empty(), "unpinned 文件夹下的文件不应被要求下载");
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    assert!(
+        unsatisfied.is_empty(),
+        "unpinned 文件夹下的文件不应被要求下载"
+    );
 
-    // 移动文件到 pinned 文件夹
     client::db::nodes::move_node(&env.client_pool, file_node.id, Some(pinned.id))
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied();
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
     assert_eq!(
         unsatisfied.len(),
         1,
@@ -443,23 +445,29 @@ async fn test_move_file_out_of_pinned_folder() {
     let (file_node, _) =
         create_server_file_with_blob(&env, "movable.png", Some(pinned.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     client::db::nodes::set_pin_level(&env.client_pool, pinned.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    assert_eq!(env.client_tree.list_pin_unsatisfied().len(), 1);
+    assert_eq!(
+        env.client_tree
+            .list_pin_unsatisfied(&env.client_cache)
+            .len(),
+        1
+    );
 
-    // 移出 pinned
     client::db::nodes::move_node(&env.client_pool, file_node.id, Some(unpinned.id))
         .await
         .unwrap();
     reload_tree(&env).await;
 
     assert!(
-        env.client_tree.list_pin_unsatisfied().is_empty(),
+        env.client_tree
+            .list_pin_unsatisfied(&env.client_cache)
+            .is_empty(),
         "移出 pinned 文件夹后不应再要求下载"
     );
 }
@@ -475,22 +483,28 @@ async fn test_deleted_file_not_in_unsatisfied() {
     let (file_node, _) =
         create_server_file_with_blob(&env, "doomed.png", Some(folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
-    assert_eq!(env.client_tree.list_pin_unsatisfied().len(), 1);
+    assert_eq!(
+        env.client_tree
+            .list_pin_unsatisfied(&env.client_cache)
+            .len(),
+        1
+    );
 
-    // 删除文件
     client::db::nodes::soft_delete(&env.client_pool, file_node.id)
         .await
         .unwrap();
     reload_tree(&env).await;
 
     assert!(
-        env.client_tree.list_pin_unsatisfied().is_empty(),
+        env.client_tree
+            .list_pin_unsatisfied(&env.client_cache)
+            .is_empty(),
         "删除后不应出现在 unsatisfied"
     );
 }
@@ -503,22 +517,19 @@ async fn test_sync_new_file_inherits_pin() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "SyncPin", None).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 先设置文件夹 pin
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
 
-    // 服务端新增文件
     let img = make_test_image(2000, 1500, 0);
     let (new_file, _) =
         create_server_file_with_blob(&env, "new_after_pin.png", Some(folder.id), &img).await;
 
-    // 增量同步
-    pull(&env).await;
+    do_pull(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied();
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
     let ids: Vec<NodeId> = unsatisfied.iter().map(|(id, _, _, _)| *id).collect();
     assert!(
         ids.contains(&new_file.id),
@@ -532,18 +543,16 @@ async fn test_full_sync_triggers_pin_download() {
     let env = setup().await;
     let folder = create_server_folder(&env.server_pool, "AutoDL", None).await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
+    let (_file_node, blob) =
         create_server_file_with_blob(&env, "auto.png", Some(folder.id), &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 设置 pin
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    // 手动触发 pin 下载（模拟 full_sync 后的行为）
     let pin_state = client::pin_download::PinDownloadState::new();
     client::pin_download::trigger_pin_download(
         &env.client_pool,
@@ -551,6 +560,7 @@ async fn test_full_sync_triggers_pin_download() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
@@ -572,7 +582,7 @@ async fn test_pin_download_state_tracking() {
     let img3 = make_test_image(2000, 1500, 7);
     let _ = create_server_file_with_blob(&env, "t3.png", Some(folder.id), &img3).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     client::db::nodes::set_pin_level(&env.client_pool, folder.id, CacheTier::Resampled)
         .await
@@ -586,10 +596,10 @@ async fn test_pin_download_state_tracking() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
-    // 下载完成后 pending 应为 0
     assert_eq!(pin_state.pending_count(), 0);
 }
 
@@ -600,12 +610,10 @@ async fn test_pin_download_state_tracking() {
 async fn test_upgrade_pin_level_triggers_download() {
     let env = setup().await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
-        create_server_file_with_blob(&env, "upgrade.png", None, &img).await;
+    let (file_node, blob) = create_server_file_with_blob(&env, "upgrade.png", None, &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 先 pin 到 Resampled
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Resampled)
         .await
         .unwrap();
@@ -618,13 +626,13 @@ async fn test_upgrade_pin_level_triggers_download() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
     assert!(env.client_cache.has_resampled(&blob.content_hash));
     assert!(!env.client_cache.has_blob(&blob.content_hash));
 
-    // 提升到 Full
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Full)
         .await
         .unwrap();
@@ -636,6 +644,7 @@ async fn test_upgrade_pin_level_triggers_download() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
@@ -650,12 +659,10 @@ async fn test_upgrade_pin_level_triggers_download() {
 async fn test_downgrade_pin_no_delete() {
     let env = setup().await;
     let img = make_test_image(2000, 1500, 0);
-    let (file_node, blob) =
-        create_server_file_with_blob(&env, "downgrade.png", None, &img).await;
+    let (file_node, blob) = create_server_file_with_blob(&env, "downgrade.png", None, &img).await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
-    // 先 Full
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Full)
         .await
         .unwrap();
@@ -668,24 +675,25 @@ async fn test_downgrade_pin_no_delete() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
     assert!(env.client_cache.has_blob(&blob.content_hash));
 
-    // 降到 None
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::None)
         .await
         .unwrap();
     reload_tree(&env).await;
 
-    // 已下载的文件不应被删除
     assert!(
         env.client_cache.has_blob(&blob.content_hash),
         "降级 pin 不应删除已缓存内容"
     );
     assert!(
-        env.client_tree.list_pin_unsatisfied().is_empty(),
+        env.client_tree
+            .list_pin_unsatisfied(&env.client_cache)
+            .is_empty(),
         "降级后无 unsatisfied"
     );
 }
@@ -699,7 +707,7 @@ async fn test_pin_non_image_file() {
     let (file_node, blob) =
         create_server_file_with_blob(&env, "data.txt", None, b"some text content").await;
 
-    bootstrap(&env).await;
+    do_bootstrap(&env).await;
 
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Full)
         .await
@@ -713,35 +721,9 @@ async fn test_pin_non_image_file() {
         &env.client_tree,
         &env.server_url,
         &pin_state,
+        &env.broadcaster,
     )
     .await;
 
     assert!(env.client_cache.has_blob(&blob.content_hash));
-}
-
-// ---- 辅助函数 ----
-
-/// 重新加载内存树
-async fn reload_tree(env: &TestEnv) {
-    let nodes = client::db::nodes::list_all(&env.client_pool)
-        .await
-        .unwrap_or_default();
-    let blob_rows = client::db::blobs::list_all_with_cache(&env.client_pool)
-        .await
-        .unwrap_or_default();
-    let blobs: Vec<(domain::BlobId, client::tree::BlobInfo)> = blob_rows
-        .into_iter()
-        .map(|(blob, cache)| {
-            (
-                blob.id,
-                client::tree::BlobInfo {
-                    mime: blob.mime,
-                    has_original: cache.has_original,
-                    has_resampled: cache.has_resampled,
-                    has_thumbnail: cache.has_thumbnail,
-                },
-            )
-        })
-        .collect();
-    env.client_tree.load(nodes, blobs);
 }

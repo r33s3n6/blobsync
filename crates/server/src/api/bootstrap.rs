@@ -11,7 +11,6 @@ use crate::AppState;
 pub struct BootstrapResponse {
     pub nodes: Vec<Node>,
     pub blobs: Vec<Blob>,
-    /// 当前最新 seq，客户端用于后续增量同步
     pub latest_seq: i64,
 }
 
@@ -26,8 +25,6 @@ pub async fn bootstrap_tree(State(state): State<AppState>) -> AppResult<Json<Boo
     }))
 }
 
-// ---- 增量同步 ----
-
 #[derive(Deserialize)]
 pub struct ChangesQuery {
     pub since: i64,
@@ -40,24 +37,19 @@ pub struct ChangeItem {
     pub node_id: String,
     pub change_type: i32,
     pub version: i64,
-    /// 变更涉及的节点数据（deleted=true 代表 tombstone）
     pub node: Option<Node>,
 }
 
 #[derive(Serialize)]
 pub struct ChangesResponse {
     pub changes: Vec<ChangeItem>,
-    /// 本次返回的最大 seq（用作分页游标）
     pub latest_seq: i64,
-    /// 服务端全局最新 seq（用于计算待拉取数）
     pub global_latest_seq: i64,
-    /// 是否还有更多
     pub has_more: bool,
-    /// 本批次变更中涉及的新 blob 元数据（客户端若无记录需保存）
+    /// 本批次变更中涉及的新 blob 元数据
     pub blobs: Vec<Blob>,
 }
 
-/// 增量同步：返回 since_seq 之后的变更
 pub async fn changes_since(
     State(state): State<AppState>,
     Query(q): Query<ChangesQuery>,
@@ -68,7 +60,6 @@ pub async fn changes_since(
     let entries: Vec<_> = entries.into_iter().take(limit as usize).collect();
 
     let mut changes = Vec::with_capacity(entries.len());
-    // 收集此批次新出现的 blob_id，随响应返回元数据，避免客户端单独查询
     let mut blob_ids = std::collections::HashSet::new();
     for entry in &entries {
         let node = db::nodes::get_by_id_including_deleted(&state.db, entry.node_id).await?;

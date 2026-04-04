@@ -1,10 +1,15 @@
-import { useState, useEffect, useCallback } from 'react';
-import type { ClientNode, NodeId, SortOrder } from './types';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import type { ClientNode, NodeId, SortOrder, SyncSummary } from './types';
 import { api } from './api';
+import { useWebSocket, buildWsUrl } from './hooks/useWebSocket';
+import type { WsEvent } from './hooks/useWebSocket';
 import { FolderGrid } from './components/FolderGrid';
 import { ImageViewer } from './components/ImageViewer';
 import { MetadataPanel } from './components/MetadataPanel';
 import { Toolbar } from './components/Toolbar';
+
+// WS URL 在模块级建立，避免每次渲染重新计算
+const WS_URL = buildWsUrl('/api/ws');
 
 export default function App() {
     const [nodes, setNodes] = useState<ClientNode[]>([]);
@@ -15,17 +20,77 @@ export default function App() {
     const [viewerIndex, setViewerIndex] = useState<number | null>(null);
     const [loading, setLoading] = useState(false);
     const [searchMode, setSearchMode] = useState(false);
-    // 当前文件夹的排序方式，进入文件夹时从节点的 sort_order 初始化
     const [sortOrder, setSortOrder] = useState<SortOrder>('NameAsc');
-    const [statusTick, setStatusTick] = useState(0);
     const [toast, setToast] = useState<string | null>(null);
+    const [syncStatus, setSyncStatus] = useState<SyncSummary | null>(null);
+    const [wsConnected, setWsConnected] = useState(false);
 
     const currentFolderId = path[path.length - 1].id;
+
+    // 用 ref 让 WS 事件处理器始终访问最新的 loadNodes / searchMode，避免 stale closure
+    const loadNodesRef = useRef<() => Promise<void>>(() => Promise.resolve());
+    const searchModeRef = useRef(searchMode);
+    useEffect(() => { searchModeRef.current = searchMode; }, [searchMode]);
 
     const showToast = (msg: string) => {
         setToast(msg);
         setTimeout(() => setToast(null), 3000);
     };
+
+    const refreshSyncStatus = useCallback(() => {
+        api.syncStatus().then(setSyncStatus).catch(() => { });
+    }, []);
+
+    // 初始拉取同步状态
+    useEffect(() => { refreshSyncStatus(); }, [refreshSyncStatus]);
+
+    // WebSocket：接收服务端推送事件，驱动视图更新
+    useWebSocket(WS_URL, {
+        onConnect: () => setWsConnected(true),
+        onDisconnect: () => setWsConnected(false),
+        onEvent: useCallback((event: WsEvent) => {
+            switch (event.type) {
+                case 'NodesChanged':
+                case 'SyncCompleted':
+                    // 非搜索模式下刷新当前列表
+                    if (!searchModeRef.current) {
+                        loadNodesRef.current();
+                    }
+                    // 节点变更（含 pin 级别）可能影响同步状态，统一刷新
+                    refreshSyncStatus();
+                    break;
+                case 'BlobCached': {
+                    const { blob_id, tier } = event.data;
+                    // 'thumbnail' 事件只表示缩略图已缓存，不影响 content_tier
+                    // 'full'/'resampled' 才更新内容级别
+                    const updateContentTier = tier !== 'thumbnail';
+                    const newTier =
+                        tier === 'full' ? 'Full' :
+                            tier === 'resampled' ? 'Resampled' : undefined;
+                    const patch = {
+                        has_thumbnail: true,
+                        ...(updateContentTier && newTier ? { content_tier: newTier as ClientNode['content_tier'] } : {}),
+                    };
+                    setNodes(prev => prev.map(n =>
+                        n.blob_id === blob_id ? { ...n, ...patch } : n
+                    ));
+                    // 同步更新 selected，防止面板显示过时状态
+                    setSelected(prev =>
+                        prev?.blob_id === blob_id ? { ...prev, ...patch } : prev
+                    );
+                    break;
+                }
+                case 'PinProgress': {
+                    const { pending, active } = event.data;
+                    setSyncStatus(prev => prev
+                        ? { ...prev, pin_downloads_pending: pending, pin_downloading: active }
+                        : prev
+                    );
+                    break;
+                }
+            }
+        }, [refreshSyncStatus]),
+    });
 
     const loadNodes = useCallback(async () => {
         setLoading(true);
@@ -34,12 +99,17 @@ export default function App() {
                 ? await api.listChildren(currentFolderId)
                 : await api.listRoots();
             setNodes(data);
+            // 同步 selected，防止 MetadataPanel 显示过时的 content_tier / has_thumbnail
+            setSelected(prev => prev ? (data.find(n => n.id === prev.id) ?? prev) : null);
         } catch (e) {
             console.error('加载失败', e);
         } finally {
             setLoading(false);
         }
     }, [currentFolderId]);
+
+    // 同步 ref，让 WS handler 始终能调用最新版本的 loadNodes
+    useEffect(() => { loadNodesRef.current = loadNodes; }, [loadNodes]);
 
     // 进入文件夹时，读取该文件夹的 sort_order 作为排序方式
     useEffect(() => {
@@ -105,35 +175,38 @@ export default function App() {
             prev.map((n) => (n.id === updated.id ? updated : n))
         );
         setSelected(updated);
-        // 如果更新的是当前文件夹的排序方式，同步更新排序状态
         if (updated.id === currentFolderId && updated.sort_order !== sortOrder) {
             setSortOrder(updated.sort_order);
         }
-        setStatusTick((t) => t + 1);
     };
 
-    // 切换排序时保存到当前文件夹
     const handleSortChange = async (sort: SortOrder) => {
         setSortOrder(sort);
         if (currentFolderId) {
             try {
                 await api.updateNode(currentFolderId, { sort_order: sort });
-                setStatusTick((t) => t + 1);
             } catch (e) {
                 console.error('保存排序失败', e);
             }
         }
     };
 
-    const handleSyncDone = (msg: string) => {
+    const handleImportDone = useCallback((msg: string) => {
         showToast(msg);
+        // 导入后 pending_ops 增加，需要刷新同步状态
+        refreshSyncStatus();
         loadNodes();
-        setStatusTick((t) => t + 1);
+    }, [refreshSyncStatus, loadNodes]);
+
+    const handleSyncDone = (msg: string, status?: SyncSummary) => {
+        showToast(msg);
+        if (status) setSyncStatus(status);
+        else refreshSyncStatus();
+        loadNodes();
     };
 
     const handleDelete = async (id: NodeId) => {
         await api.deleteNode(id);
-        setStatusTick((t) => t + 1);
         setNodes((prev) => {
             const newNodes = prev.filter((n) => n.id !== id);
             if (viewerIndex !== null) {
@@ -177,20 +250,22 @@ export default function App() {
                 searchMode={searchMode}
                 onExitSearch={exitSearch}
                 folderId={currentFolderId}
-                onRefresh={loadNodes}
+                onImportDone={handleImportDone}
                 sortOrder={sortOrder}
                 onSortChange={handleSortChange}
-                statusTick={statusTick}
+                syncStatus={syncStatus}
+                wsConnected={wsConnected}
                 onSyncDone={handleSyncDone}
             />
 
             <div className="flex flex-1 overflow-hidden">
                 <main className="flex-1 overflow-y-auto p-4">
-                    {loading ? (
+                    {/* 首次加载（列表为空）才显示占位符，避免刷新时闪烁 */}
+                    {loading && nodes.length === 0 ? (
                         <div className="flex items-center justify-center h-full text-gray-500">
                             加载中...
                         </div>
-                    ) : nodes.length === 0 ? (
+                    ) : !loading && nodes.length === 0 ? (
                         <div className="flex items-center justify-center h-full text-gray-500">
                             {searchMode ? '无搜索结果' : '空文件夹'}
                         </div>
@@ -228,7 +303,6 @@ export default function App() {
                 />
             )}
 
-            {/* Toast 通知 */}
             {toast && (
                 <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-gray-800 text-gray-100 px-4 py-2 rounded-lg shadow-lg text-sm z-50 border border-gray-700">
                     {toast}
@@ -249,4 +323,3 @@ function isImageName(name: string): boolean {
 function isVideoName(name: string): boolean {
     return /\.(mp4|webm|mkv|avi|mov|m4v)$/i.test(name);
 }
-

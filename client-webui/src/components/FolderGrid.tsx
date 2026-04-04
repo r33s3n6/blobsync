@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { ClientNode, NodeId, SortOrder } from '../types';
 import { api } from '../api';
 
@@ -114,11 +115,12 @@ function Card({
             {/* 缩略图区域 */}
             <div className="aspect-square bg-gray-900 flex items-center justify-center overflow-hidden">
                 {imgUrl ? (
-                    <img
+                    <ThumbnailImage
+                        key={`${thumbId}-${node.has_thumbnail}`}
                         src={imgUrl}
                         alt={node.name}
-                        className="w-full h-full object-cover"
-                        loading="lazy"
+                        fallback={isFolder ? <FolderIcon /> : isVideo ? <VideoIcon /> : <FileIcon />}
+                        offline={isFolder ? <FolderIcon dimmed /> : isVideo ? <OfflineIcon /> : <OfflineIcon />}
                     />
                 ) : isFolder ? (
                     <FolderIcon />
@@ -144,75 +146,136 @@ function Card({
                             {node.tags.length > 2 && '…'}
                         </span>
                     )}
-                    <SyncBadge node={node} />
+                    <div className="ml-auto flex items-center gap-0.5 flex-shrink-0">
+                        <CacheTierLabel node={node} />
+                        <PinIcon node={node} />
+                        <SyncDot node={node} />
+                    </div>
                 </div>
             </div>
         </div>
     );
 }
 
-function SyncBadge({ node }: { node: ClientNode }) {
-    const { sync_status, effective_pin, pin_satisfied } = node;
-
-    if (sync_status === 'LocalOnly') {
-        return (
-            <span
-                className="ml-auto inline-block w-2 h-2 rounded-full bg-amber-500"
-                title="本地未提交"
-            />
-        );
+/** 本地缓存层级文字标签，仅对文件显示，与同步状态正交 */
+function CacheTierLabel({ node }: { node: ClientNode }) {
+    if (node.node_type !== 'File') return null;
+    switch (node.content_tier) {
+        case 'None':
+            return <span className="text-xs text-gray-500 leading-none" title="本地无缓存（仅远端）">远端</span>;
+        case 'Resampled':
+            return <span className="text-xs text-sky-400 leading-none" title="本地有重采样版本">采样</span>;
+        case 'Full':
+            return <span className="text-xs text-emerald-400 leading-none" title="本地有原始文件">原始</span>;
+        default:
+            return null;
     }
-    if (sync_status === 'Modified') {
-        return (
-            <span
-                className="ml-auto inline-block w-2 h-2 rounded-full bg-yellow-500"
-                title="有未同步修改"
-            />
-        );
-    }
-    if (sync_status === 'PendingDelete') {
-        return (
-            <span
-                className="ml-auto inline-block w-2 h-2 rounded-full bg-red-600"
-                title="待删除"
-            />
-        );
-    }
-    // Synced 状态：根据 effective_pin 和 pin_satisfied 判断
-    if (sync_status === 'Synced') {
-        if (effective_pin === 'None') {
-            // 无 pin 要求
-            return (
-                <span
-                    className="ml-auto inline-block w-2 h-2 rounded-full bg-gray-500"
-                    title="已入库（仅远端）"
-                />
-            );
-        }
-        if (pin_satisfied) {
-            // pin 已满足
-            return (
-                <span
-                    className="ml-auto inline-block w-2 h-2 rounded-full bg-green-500"
-                    title={`已缓存（${effective_pin === 'Full' ? '完整' : '重采样'}）`}
-                />
-            );
-        }
-        // pin 未满足，内容待下载
-        return (
-            <span
-                className="ml-auto inline-block w-2 h-2 rounded-full bg-blue-500"
-                title="内容待下载"
-            />
-        );
-    }
-    return null;
 }
 
-function FolderIcon() {
+/** pin 要求锁图标，仅在 effective_pin 非 None 时显示，颜色区分已满足/待下载 */
+function PinIcon({ node }: { node: ClientNode }) {
+    if (node.effective_pin === 'None') return null;
+    const satisfied = node.pin_satisfied;
+    const colorClass = satisfied
+        ? (node.effective_pin === 'Full' ? 'text-violet-400' : 'text-sky-400')
+        : 'text-orange-400';
+    const tierLabel = node.effective_pin === 'Full' ? '原始' : '重采样';
+    const title = `pin 要求: ${tierLabel}${satisfied ? '' : '（未满足，下载中）'}`;
     return (
-        <svg className="w-16 h-16 text-yellow-500" fill="currentColor" viewBox="0 0 24 24">
+        <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            className={`w-3 h-3 ${colorClass} flex-shrink-0`}
+        >
+            <title>{title}</title>
+            <path fillRule="evenodd" d="M10 1a4.5 4.5 0 0 0-4.5 4.5V9H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-.5V5.5A4.5 4.5 0 0 0 10 1Zm3 8V5.5a3 3 0 1 0-6 0V9h6Z" clipRule="evenodd" />
+        </svg>
+    );
+}
+
+/** 同步脏状态圆点，仅 LocalOnly/Modified/PendingDelete 时显示 */
+function SyncDot({ node }: { node: ClientNode }) {
+    switch (node.sync_status) {
+        case 'LocalOnly':
+            return <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-500 flex-shrink-0" title="本地未提交" />;
+        case 'Modified':
+            return <span className="inline-block w-1.5 h-1.5 rounded-full bg-yellow-400 flex-shrink-0" title="有未同步修改" />;
+        case 'PendingDelete':
+            return <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-600 flex-shrink-0" title="待删除" />;
+        default:
+            return null;
+    }
+}
+
+/**
+ * 缩略图组件，处理三种状态：
+ * - 加载成功：显示图片
+ * - 加载失败（服务端无图/404）：显示 fallback 占位图标
+ * - 网络不通：显示 offline 占位（不同样式）
+ *
+ * 注意：不使用 loading="lazy" + display:none 组合——Chrome 的 lazy loading
+ * 依赖 IntersectionObserver，display:none 的元素没有几何信息，永远不会被加载，
+ * 导致 onLoad/onError 永远不触发。改为叠层方案：img 始终渲染，骨架/错误层覆盖在上面。
+ */
+function ThumbnailImage({
+    src,
+    alt,
+    fallback,
+    offline,
+}: {
+    src: string;
+    alt: string;
+    fallback: React.ReactNode;
+    offline: React.ReactNode;
+}) {
+    const [state, setState] = useState<'loading' | 'ok' | 'error' | 'offline'>('loading');
+
+    return (
+        <div className="relative w-full h-full">
+            {/* img 始终在 DOM 中，确保浏览器能触发 onLoad / onError */}
+            <img
+                src={src}
+                alt={alt}
+                className="w-full h-full object-cover"
+                onLoad={() => setState('ok')}
+                onError={() => setState('error')}
+            />
+            {/* 骨架/错误层叠加在图片之上，加载完成后移除 */}
+            {state === 'loading' && (
+                <div className="absolute inset-0 bg-gray-800 animate-pulse" />
+            )}
+            {state === 'error' && (
+                <div className="absolute inset-0 bg-gray-900 flex items-center justify-center">
+                    {fallback}
+                </div>
+            )}
+            {state === 'offline' && (
+                <div className="absolute inset-0 bg-gray-900 flex items-center justify-center">
+                    {offline}
+                </div>
+            )}
+        </div>
+    );
+}
+
+function FolderIcon({ dimmed }: { dimmed?: boolean }) {
+    return (
+        <svg
+            className={`w-16 h-16 ${dimmed ? 'text-yellow-700' : 'text-yellow-500'}`}
+            fill="currentColor"
+            viewBox="0 0 24 24"
+        >
             <path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z" />
+        </svg>
+    );
+}
+
+function OfflineIcon() {
+    return (
+        <svg className="w-10 h-10 text-gray-600" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round"
+                d="M3 3l18 18M10.585 10.586A2 2 0 0012 8m0 0a2 2 0 012 2m-2-2v.01M8.111 8.111A5 5 0 0112 7a5 5 0 015 5m-9.9-.9A9 9 0 0112 4a9 9 0 019 9" />
         </svg>
     );
 }

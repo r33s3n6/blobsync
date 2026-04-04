@@ -51,7 +51,6 @@ pub async fn create_node(
         return Err(AppError::BadRequest("name is required".into()));
     }
 
-    // 如果指定了 parent_id，确认存在且是文件夹
     if let Some(pid) = req.parent_id {
         let parent = db::nodes::get_by_id(&state.db, pid)
             .await?
@@ -103,7 +102,6 @@ pub async fn move_node(
     Path(id): Path<NodeId>,
     Json(req): Json<MoveRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    // 不能移动到自身下面
     if req.parent_id == Some(id) {
         return Err(AppError::BadRequest("cannot move into self".into()));
     }

@@ -11,6 +11,7 @@ async fn test_bootstrap_empty() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -32,20 +33,21 @@ async fn test_bootstrap_with_nodes() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
     assert_eq!(summary.synced_nodes, 2);
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].node.name, "Root");
 
-    let children = client::db::nodes::list_children(&env.client_pool, root.id)
-        .await
-        .unwrap();
+    let children = env.client_tree.list_children(
+        root.id,
+        domain::SortOrder::default(),
+        &env.client_cache,
+    );
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].node.name, "Child");
 }
@@ -60,6 +62,7 @@ async fn test_incremental_pull_after_bootstrap() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -71,14 +74,13 @@ async fn test_incremental_pull_after_bootstrap() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
     assert!(summary.synced_nodes >= 1);
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert!(roots.iter().any(|n| n.node.name == "NewFolder"));
 }
 
@@ -94,13 +96,12 @@ async fn test_incremental_detects_delete() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert_eq!(roots.len(), 1);
 
     server::db::nodes::soft_delete(&env.server_pool, folder.id)
@@ -112,13 +113,12 @@ async fn test_incremental_detects_delete() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert!(roots.is_empty());
 }
 
@@ -132,6 +132,7 @@ async fn test_full_sync() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -143,14 +144,13 @@ async fn test_full_sync() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
     assert!(summary.synced_nodes >= 1);
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert!(roots.iter().any(|n| n.node.name == "ServerSide"));
 }
 
@@ -178,6 +178,7 @@ async fn test_bootstrap_idempotent() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -186,13 +187,12 @@ async fn test_bootstrap_idempotent() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
 
-    let roots = client::db::nodes::list_roots(&env.client_pool)
-        .await
-        .unwrap();
+    let roots = env.client_tree.list_roots(&env.client_cache);
     assert_eq!(roots.len(), 1);
 }
 
@@ -208,6 +208,7 @@ async fn test_server_update_syncs_to_client() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -237,6 +238,7 @@ async fn test_server_update_syncs_to_client() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();

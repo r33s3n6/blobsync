@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS blobs (
     size_bytes INTEGER NOT NULL,
     mime TEXT NOT NULL,
     ext TEXT NOT NULL DEFAULT '',        -- 文件扩展名（不含点号）
-    -- storage_key/thumbnail_key/resampled_key 均可由 content_hash 推导，不存储
+    thumbnail_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
+    resampled_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
     created_at INTEGER NOT NULL         -- Unix 毫秒
 );
 

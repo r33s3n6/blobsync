@@ -20,7 +20,7 @@ async fn run_random_session(seed: u64, rounds: usize, ops_per_round: usize) {
         harness.sync_all().await;
     }
 
-    // 多轮同步确保变更完全传播：A push -> server -> B pull -> B push -> server -> A pull
+    // 多轮同步确保变更完全传播
     for _ in 0..3 {
         harness.sync_all().await;
     }
@@ -51,7 +51,6 @@ async fn run_random_session(seed: u64, rounds: usize, ops_per_round: usize) {
     );
 
     // 验证每个客户端所有文件节点的 blob 元数据完整性
-    // 如果 incremental_pull 路径遗漏 blob 元数据，此处会 panic
     harness.verify_blobs_complete().await;
 }
 
@@ -82,12 +81,16 @@ async fn test_random_sync_server_only() {
     let c0 = create_client().await;
     let c1 = create_client().await;
 
-    client::sync::bootstrap(&c0.pool, &c0.cache, &c0.tree, &env.server_url)
-        .await
-        .unwrap();
-    client::sync::bootstrap(&c1.pool, &c1.cache, &c1.tree, &env.server_url)
-        .await
-        .unwrap();
+    client::sync::bootstrap(
+        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+    )
+    .await
+    .unwrap();
+    client::sync::bootstrap(
+        &c1.pool, &c1.cache, &c1.tree, &env.server_url, &c1.broadcaster,
+    )
+    .await
+    .unwrap();
 
     let mut rng = StdRng::seed_from_u64(555);
     for _ in 0..10 {
@@ -104,12 +107,16 @@ async fn test_random_sync_server_only() {
             .unwrap();
     }
 
-    client::sync::full_sync(&c0.pool, &c0.cache, &c0.tree, &env.server_url)
-        .await
-        .unwrap();
-    client::sync::full_sync(&c1.pool, &c1.cache, &c1.tree, &env.server_url)
-        .await
-        .unwrap();
+    client::sync::full_sync(
+        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+    )
+    .await
+    .unwrap();
+    client::sync::full_sync(
+        &c1.pool, &c1.cache, &c1.tree, &env.server_url, &c1.broadcaster,
+    )
+    .await
+    .unwrap();
 
     let server_all = server::db::nodes::list_all_active(&env.server_pool)
         .await

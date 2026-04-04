@@ -7,14 +7,16 @@ use walkdir::WalkDir;
 
 use crate::cache::BlobCache;
 use crate::db;
+use crate::tree::{BlobInfo, NodeTree};
+use crate::ws::{Broadcaster, WsEvent};
 
-/// 导入本地目录到某个父节点下。
-/// - 原始文件存入本地缓存，blob 标记 needs_upload=true，等待 push_blobs 同步到服务端
-/// - 缩略图/resampled 按需由服务端生成，不在导入时生成（避免阻塞）
-/// - 每个创建的节点都加入 pending_ops，以便下次同步时推送到服务端
+/// 导入本地目录到指定父节点。
+/// blob 标记 needs_upload=true，等 push_blobs 上传到服务端。
 pub async fn import_directory(
     pool: &SqlitePool,
     cache: &BlobCache,
+    tree: &NodeTree,
+    broadcaster: &Broadcaster,
     source: &Path,
     parent_id: Option<NodeId>,
 ) -> anyhow::Result<Vec<Node>> {
@@ -23,7 +25,6 @@ pub async fn import_directory(
     }
 
     let mut created = Vec::new();
-    // 路径 → 节点 ID 映射，用于维持目录结构
     let mut dir_map = std::collections::HashMap::new();
     dir_map.insert(source.to_path_buf(), parent_id);
 
@@ -32,7 +33,6 @@ pub async fn import_directory(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
 
-        // 跳过隐藏文件
         if name.starts_with('.') {
             continue;
         }
@@ -49,7 +49,7 @@ pub async fn import_directory(
                 name: name.clone(),
                 node_type: NodeType::Folder,
                 blob_id: None,
-                sort_order: SortOrder::NameAsc,
+                sort_order: SortOrder::default(),
                 remark: None,
                 tags: vec![],
                 rating: None,
@@ -59,14 +59,25 @@ pub async fn import_directory(
                 updated_at: now,
             };
             db::nodes::insert(pool, &node, SyncStatus::LocalOnly).await?;
-            // 顶层导入文件夹设置 pin_level=Full，子节点通过 effective_pin 继承
             let is_top_level = this_parent_id == parent_id;
             if is_top_level {
                 db::nodes::set_pin_level(pool, node_id, CacheTier::Full).await?;
             }
-            // 加入 pending_ops，等待推送到服务端
-            db::ops::add(pool, &node.id.to_string(), 0, &serde_json::to_string(&node)?, None).await?;
+            db::ops::add(
+                pool,
+                &node.id.to_string(),
+                0,
+                &serde_json::to_string(&node)?,
+                None,
+            )
+            .await?;
             dir_map.insert(path.to_path_buf(), Some(node_id));
+
+            // 更新内存树
+            if let Ok(Some(cn)) = db::nodes::get_by_id(pool, node_id).await {
+                tree.upsert(cn);
+            }
+
             created.push(node);
         } else if entry.file_type().is_file() {
             let data = tokio::fs::read(path).await?;
@@ -78,10 +89,8 @@ pub async fn import_directory(
                 .first_or_octet_stream()
                 .to_string();
 
-            // 存储 blob 到本地缓存（原始文件）
             let (hash, _rel_path) = cache.store_blob(&data).await?;
 
-            // 去重：同一 hash 复用已有 blob
             let blob = match db::blobs::find_by_hash(pool, &hash).await? {
                 Some(existing) => existing,
                 None => {
@@ -95,6 +104,8 @@ pub async fn import_directory(
                         size_bytes: data.len() as i64,
                         mime: mime.clone(),
                         ext,
+                        thumbnail_status: domain::VariantStatus::initial_thumbnail(&mime),
+                        resampled_status: domain::VariantStatus::initial_resampled(&mime),
                         created_at: Utc::now(),
                     };
                     db::blobs::insert(pool, &blob).await?;
@@ -102,7 +113,6 @@ pub async fn import_directory(
                 }
             };
 
-            // 缩略图/resampled 不在导入时生成，needs_upload=true 标记待上传到服务端
             db::blobs::mark_needs_upload(pool, blob.id).await?;
 
             let node_id = NodeId::new();
@@ -123,13 +133,35 @@ pub async fn import_directory(
                 updated_at: now,
             };
             db::nodes::insert(pool, &node, SyncStatus::LocalOnly).await?;
-            // content_tier 从 blobs.has_original 动态推断，无需手动设置
+            db::ops::add(
+                pool,
+                &node.id.to_string(),
+                0,
+                &serde_json::to_string(&node)?,
+                None,
+            )
+            .await?;
 
-            // 加入 pending_ops，等待推送到服务端
-            db::ops::add(pool, &node.id.to_string(), 0, &serde_json::to_string(&node)?, None).await?;
+            // 更新内存树
+            tree.set_blob_info(
+                blob.id,
+                BlobInfo {
+                    content_hash: blob.content_hash.clone(),
+                    mime: blob.mime.clone(),
+                },
+            );
+            if let Ok(Some(cn)) = db::nodes::get_by_id(pool, node_id).await {
+                tree.upsert(cn);
+            }
 
             created.push(node);
         }
+    }
+
+    // 通知 UI
+    let node_ids: Vec<String> = created.iter().map(|n| n.id.to_string()).collect();
+    if !node_ids.is_empty() {
+        broadcaster.send(WsEvent::NodesChanged { node_ids });
     }
 
     Ok(created)

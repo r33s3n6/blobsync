@@ -1,17 +1,16 @@
 use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
 use axum::http::header;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder};
+use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
 
-use crate::blob_store::variants;
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::variants::{ensure_variant, spawn_background_variants, VariantKind};
 use crate::AppState;
 
-/// 从文件名提取扩展名（不含点号，小写）
 fn ext_from_name(name: &str) -> String {
     std::path::Path::new(name)
         .extension()
@@ -32,78 +31,64 @@ fn ext_from_mime(mime: &str) -> &str {
     }
 }
 
-/// 确保缩略图已生成并存储，返回 key。key 由 content_hash 推导，无需写 DB。
-async fn ensure_thumbnail(
-    blob_store: &crate::blob_store::BlobStore,
-    content_hash: &str,
-    mime: &str,
-) -> Option<String> {
-    let h = content_hash;
-    let thumb_key = format!("_thumb/{}/{}/{}.webp", &h[..2], &h[2..4], h);
-    let storage_key = format!("{}/{}/{}", &h[..2], &h[2..4], h);
+/// 统一处理 thumbnail/resampled 请求
+async fn serve_variant(state: &AppState, id: BlobId, kind: VariantKind) -> AppResult<Response> {
+    let blob = db::blobs::find_by_id(&state.db, id)
+        .await?
+        .ok_or(AppError::NotFound)?;
 
-    if blob_store.root().join(&thumb_key).exists() {
-        return Some(thumb_key);
+    if !kind.supports_mime(&blob.mime) {
+        // resampled 对非图片：降级返回原图
+        if kind == VariantKind::Resampled {
+            let data = state.blob_store.read(&blob.storage_key()).await?;
+            return Ok(([(header::CONTENT_TYPE, blob.mime)], Body::from(data)).into_response());
+        }
+        return Err(AppError::NotFound);
     }
 
-    if mime.starts_with("image/") {
-        let data = blob_store.read(&storage_key).await.ok()?;
-        let thumb_data: Vec<u8> =
-            tokio::task::spawn_blocking(move || variants::generate_thumbnail(&data))
-                .await
-                .ok()?
-                .ok()??;
-        blob_store
-            .store_with_key(&thumb_key, &thumb_data)
-            .await
-            .ok()?;
-        Some(thumb_key)
-    } else if mime.starts_with("video/") {
-        let video_path = blob_store.root().join(&storage_key);
-        let thumb_data = variants::generate_video_thumbnail(&video_path)
-            .await
-            .ok()??;
-        blob_store
-            .store_with_key(&thumb_key, &thumb_data)
-            .await
-            .ok()?;
-        Some(thumb_key)
-    } else {
-        None
+    let key = kind.key_for_hash(&blob.content_hash);
+
+    // 1. 变体已存在
+    if let Ok(data) = state.blob_store.read(&key).await {
+        return Ok((
+            [(header::CONTENT_TYPE, "image/webp".to_string())],
+            Body::from(data),
+        )
+            .into_response());
     }
+
+    // 2. 按需生成
+    if ensure_variant(
+        &state.blob_store,
+        &state.db,
+        id,
+        &blob.content_hash,
+        &blob.mime,
+        kind,
+    )
+    .await
+    {
+        let data = state
+            .blob_store
+            .read(&key)
+            .await
+            .map_err(|_| AppError::NotFound)?;
+        return Ok((
+            [(header::CONTENT_TYPE, "image/webp".to_string())],
+            Body::from(data),
+        )
+            .into_response());
+    }
+
+    let kind_name = match kind {
+        VariantKind::Thumbnail => "thumbnail",
+        VariantKind::Resampled => "resampled",
+    };
+    tracing::warn!(blob_id = %id, mime = %blob.mime, kind = kind_name, "变体不存在且无法生成，返回 404");
+    Err(AppError::NotFound)
 }
 
-/// 确保 resampled 版本已生成并存储，返回 key。
-async fn ensure_resampled(
-    blob_store: &crate::blob_store::BlobStore,
-    content_hash: &str,
-    mime: &str,
-) -> Option<String> {
-    if !mime.starts_with("image/") {
-        return None;
-    }
-    let h = content_hash;
-    let resampled_key = format!("_resampled/{}/{}/{}.webp", &h[..2], &h[2..4], h);
-    let storage_key = format!("{}/{}/{}", &h[..2], &h[2..4], h);
-
-    if blob_store.root().join(&resampled_key).exists() {
-        return Some(resampled_key);
-    }
-
-    let data = blob_store.read(&storage_key).await.ok()?;
-    let resampled_data = tokio::task::spawn_blocking(move || variants::generate_resampled(&data))
-        .await
-        .ok()?
-        .ok()??;
-    blob_store
-        .store_with_key(&resampled_key, &resampled_data)
-        .await
-        .ok()?;
-    Some(resampled_key)
-}
-
-/// 上传文件：接收 multipart，创建 blob + file 节点
-/// 上传成功后立即后台预生成缩略图和 resampled 变体
+/// 上传文件：multipart，创建 blob + file 节点
 pub async fn upload(
     State(state): State<AppState>,
     mut multipart: Multipart,
@@ -150,32 +135,24 @@ pub async fn upload(
         let size = data.len() as i64;
         let (content_hash, _storage_key) = state.blob_store.store(&data).await?;
 
-        let (blob_id, is_new_blob, new_hash, new_mime) =
-            match db::blobs::find_by_hash(&state.db, &content_hash).await? {
-                Some(existing) => (existing.id, false, String::new(), String::new()),
-                None => {
-                    let blob = Blob {
-                        id: BlobId::new(),
-                        content_hash: content_hash.clone(),
-                        size_bytes: size,
-                        mime: mime.clone(),
-                        ext,
-                        created_at: Utc::now(),
-                    };
-                    db::blobs::insert(&state.db, &blob).await?;
-                    let id = blob.id;
-                    (id, true, content_hash, mime.clone())
-                }
-            };
-
-        // 后台预生成变体，不阻塞上传响应
-        if is_new_blob && (new_mime.starts_with("image/") || new_mime.starts_with("video/")) {
-            let bs = state.blob_store.clone();
-            tokio::spawn(async move {
-                let _ = ensure_thumbnail(&bs, &new_hash, &new_mime).await;
-                let _ = ensure_resampled(&bs, &new_hash, &new_mime).await;
-            });
-        }
+        let blob_id = match db::blobs::find_by_hash(&state.db, &content_hash).await? {
+            Some(existing) => existing.id,
+            None => {
+                let blob = Blob {
+                    id: BlobId::new(),
+                    content_hash: content_hash.clone(),
+                    size_bytes: size,
+                    mime: mime.clone(),
+                    ext,
+                    thumbnail_status: VariantStatus::initial_thumbnail(&mime),
+                    resampled_status: VariantStatus::initial_resampled(&mime),
+                    created_at: Utc::now(),
+                };
+                db::blobs::insert(&state.db, &blob).await?;
+                spawn_background_variants(state.clone(), blob.id, content_hash, mime.clone());
+                blob.id
+            }
+        };
 
         let now = Utc::now();
         let node = Node {
@@ -201,15 +178,13 @@ pub async fn upload(
     Ok(Json(created_nodes))
 }
 
-/// 客户端同步上传：使用客户端指定的 blob_id。
-/// 若该 blob 已存在则幂等返回 OK。上传后后台预生成变体。
+/// 客户端同步上传（使用客户端指定的 blob_id），幂等
 pub async fn put_blob_with_id(
     State(state): State<AppState>,
     Path(id): Path<BlobId>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> AppResult<Json<()>> {
-    // 幂等：已存在则直接返回
     if db::blobs::find_by_id(&state.db, id).await?.is_some() {
         return Ok(Json(()));
     }
@@ -229,19 +204,12 @@ pub async fn put_blob_with_id(
         size_bytes: body.len() as i64,
         mime: mime.clone(),
         ext,
+        thumbnail_status: VariantStatus::initial_thumbnail(&mime),
+        resampled_status: VariantStatus::initial_resampled(&mime),
         created_at: Utc::now(),
     };
     db::blobs::insert(&state.db, &blob).await?;
-
-    // 后台预生成变体
-    if mime.starts_with("image/") || mime.starts_with("video/") {
-        let bs = state.blob_store.clone();
-        let mime_c = mime.clone();
-        tokio::spawn(async move {
-            let _ = ensure_thumbnail(&bs, &content_hash, &mime_c).await;
-            let _ = ensure_resampled(&bs, &content_hash, &mime_c).await;
-        });
-    }
+    spawn_background_variants(state.clone(), id, content_hash, mime);
 
     Ok(Json(()))
 }
@@ -266,77 +234,18 @@ pub async fn download(
     ))
 }
 
-/// 缩略图：优先读缓存，不存在则按需生成并写回
+/// 缩略图
 pub async fn thumbnail(
     State(state): State<AppState>,
     Path(id): Path<BlobId>,
 ) -> AppResult<impl IntoResponse> {
-    let blob = db::blobs::find_by_id(&state.db, id)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let key = blob.thumbnail_key();
-    // key 总是可推导，直接尝试读取；不存在则生成
-    if let Ok(data) = state.blob_store.read(&key).await {
-        return Ok((
-            [(header::CONTENT_TYPE, "image/webp".to_string())],
-            Body::from(data),
-        ));
-    }
-
-    if ensure_thumbnail(&state.blob_store, &blob.content_hash, &blob.mime)
-        .await
-        .is_some()
-    {
-        let data = state
-            .blob_store
-            .read(&key)
-            .await
-            .map_err(|_| AppError::NotFound)?;
-        return Ok((
-            [(header::CONTENT_TYPE, "image/webp".to_string())],
-            Body::from(data),
-        ));
-    }
-
-    Err(AppError::NotFound)
+    serve_variant(&state, id, VariantKind::Thumbnail).await
 }
 
-/// Resampled 版本：优先读缓存，不存在则按需生成并写回（图片）
+/// Resampled 版本（图片降采样；非图片降级返回原图）
 pub async fn resampled(
     State(state): State<AppState>,
     Path(id): Path<BlobId>,
 ) -> AppResult<impl IntoResponse> {
-    let blob = db::blobs::find_by_id(&state.db, id)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let key = blob.resampled_key();
-    if let Ok(data) = state.blob_store.read(&key).await {
-        return Ok((
-            [(header::CONTENT_TYPE, "image/webp".to_string())],
-            Body::from(data),
-        ));
-    }
-
-    if blob.mime.starts_with("image/") {
-        if ensure_resampled(&state.blob_store, &blob.content_hash, &blob.mime)
-            .await
-            .is_some()
-        {
-            let data = state
-                .blob_store
-                .read(&key)
-                .await
-                .map_err(|_| AppError::NotFound)?;
-            return Ok((
-                [(header::CONTENT_TYPE, "image/webp".to_string())],
-                Body::from(data),
-            ));
-        }
-    }
-
-    // 原图不够大（无 resampled），直接返回原图
-    let data = state.blob_store.read(&blob.storage_key()).await?;
-    Ok(([(header::CONTENT_TYPE, blob.mime)], Body::from(data)))
+    serve_variant(&state, id, VariantKind::Resampled).await
 }

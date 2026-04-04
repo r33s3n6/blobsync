@@ -13,6 +13,7 @@ async fn test_push_create() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -43,6 +44,7 @@ async fn test_push_delete() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -75,6 +77,7 @@ async fn test_push_idempotent() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -150,6 +153,7 @@ async fn test_push_updates_sync_status_to_synced() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -188,6 +192,7 @@ async fn test_push_delete_updates_sync_status() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -203,7 +208,6 @@ async fn test_push_delete_updates_sync_status() {
         .await
         .unwrap();
 
-    // deleted 节点不被 get_by_id 返回，直接查 DB
     let row: Option<(i32,)> = sqlx::query_as("SELECT sync_status FROM nodes WHERE id = ?")
         .bind(folder.id.0.as_bytes().as_slice())
         .fetch_optional(&env.client_pool)
@@ -226,6 +230,7 @@ async fn test_full_sync_clears_all_local_status() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -238,6 +243,8 @@ async fn test_full_sync_clears_all_local_status() {
     let created = client::import::import_directory(
         &env.client_pool,
         &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
         import_dir.path(),
         None,
     )
@@ -258,6 +265,7 @@ async fn test_full_sync_clears_all_local_status() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();

@@ -11,7 +11,6 @@ pub async fn create_pool(db_path: &str) -> anyhow::Result<SqlitePool> {
         .connect(&url)
         .await?;
 
-    // 启用 WAL 模式和外键
     sqlx::query("PRAGMA journal_mode=WAL")
         .execute(&pool)
         .await?;

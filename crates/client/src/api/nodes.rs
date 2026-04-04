@@ -1,17 +1,28 @@
 use std::path::PathBuf;
 
-use axum::extract::{Path, Query, State};
 use axum::Json;
+use axum::extract::{Path, Query, State};
 use domain::{CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus};
 use serde::Deserialize;
 
+use crate::AppState;
 use crate::db;
 use crate::db::nodes::{ClientNode, NodeUpdate, SearchFilter};
 use crate::error::{AppError, AppResult};
-use crate::AppState;
+use crate::ws::WsEvent;
+
+/// 自定义反序列化：区分字段缺失（None）、字段值为 null（Some(None)）、字段有值（Some(Some(x))）
+/// 配合 #[serde(default)] 使用，解决 serde 默认行为下无法清空 nullable 字段的问题
+fn deser_opt_opt<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(de).map(Some)
+}
 
 pub async fn list_roots(State(state): State<AppState>) -> AppResult<Json<Vec<ClientNode>>> {
-    let nodes = state.tree.list_roots();
+    let nodes = state.tree.list_roots(&state.cache);
     Ok(Json(nodes))
 }
 
@@ -19,7 +30,10 @@ pub async fn get_node(
     State(state): State<AppState>,
     Path(id): Path<NodeId>,
 ) -> AppResult<Json<ClientNode>> {
-    let node = state.tree.get_by_id(id).ok_or(AppError::NotFound)?;
+    let node = state
+        .tree
+        .get_by_id(id, &state.cache)
+        .ok_or(AppError::NotFound)?;
     Ok(Json(node))
 }
 
@@ -27,9 +41,12 @@ pub async fn list_children(
     State(state): State<AppState>,
     Path(id): Path<NodeId>,
 ) -> AppResult<Json<Vec<ClientNode>>> {
-    let parent = state.tree.get_by_id(id).ok_or(AppError::NotFound)?;
+    let parent = state
+        .tree
+        .get_by_id(id, &state.cache)
+        .ok_or(AppError::NotFound)?;
     let sort = parent.node.sort_order;
-    let children = state.tree.list_children(id, sort);
+    let children = state.tree.list_children(id, sort, &state.cache);
     Ok(Json(children))
 }
 
@@ -45,7 +62,10 @@ pub async fn create_node(
     Json(req): Json<CreateNodeRequest>,
 ) -> AppResult<Json<ClientNode>> {
     if let Some(pid) = req.parent_id {
-        let parent = state.tree.get_by_id(pid).ok_or(AppError::NotFound)?;
+        let parent = state
+            .tree
+            .get_by_id(pid, &state.cache)
+            .ok_or(AppError::NotFound)?;
         if parent.node.node_type == NodeType::File {
             return Err(AppError::BadRequest("不能在文件下创建子节点".into()));
         }
@@ -69,7 +89,6 @@ pub async fn create_node(
     };
 
     db::nodes::insert(&state.db, &node, SyncStatus::LocalOnly).await?;
-
     db::ops::add(
         &state.db,
         &node.id.to_string(),
@@ -79,11 +98,14 @@ pub async fn create_node(
     )
     .await?;
 
-    // 更新内存树
     let created = db::nodes::get_by_id(&state.db, node.id)
         .await?
         .ok_or(AppError::Internal(anyhow::anyhow!("刚创建的节点找不到")))?;
     state.tree.upsert(created.clone());
+
+    state.broadcaster.send(WsEvent::NodesChanged {
+        node_ids: vec![node.id.to_string()],
+    });
 
     Ok(Json(created))
 }
@@ -91,8 +113,11 @@ pub async fn create_node(
 #[derive(Deserialize)]
 pub struct UpdateNodeRequest {
     pub name: Option<String>,
+    // 使用 deser_opt_opt 以区分字段缺失（不改）、null（清空）、有值（设置）
+    #[serde(default, deserialize_with = "deser_opt_opt")]
     pub remark: Option<Option<String>>,
     pub tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deser_opt_opt")]
     pub rating: Option<Option<i32>>,
     pub sort_order: Option<SortOrder>,
 }
@@ -122,9 +147,12 @@ pub async fn update_node(
     )
     .await?;
 
-    // 更新内存树，再从树中读取以获得封面等enriched信息
     state.tree.upsert(node.clone());
-    let enriched = state.tree.get_by_id(id).unwrap_or(node);
+    let enriched = state.tree.get_by_id(id, &state.cache).unwrap_or(node);
+
+    state.broadcaster.send(WsEvent::NodesChanged {
+        node_ids: vec![id.to_string()],
+    });
 
     Ok(Json(enriched))
 }
@@ -153,10 +181,13 @@ pub async fn move_node(
     )
     .await?;
 
-    // 更新内存树
     if let Ok(Some(updated)) = db::nodes::get_by_id(&state.db, id).await {
         state.tree.upsert(updated);
     }
+
+    state.broadcaster.send(WsEvent::NodesChanged {
+        node_ids: vec![id.to_string()],
+    });
 
     Ok(Json(()))
 }
@@ -166,11 +197,12 @@ pub async fn delete_node(
     Path(id): Path<NodeId>,
 ) -> AppResult<Json<serde_json::Value>> {
     let affected = db::nodes::soft_delete(&state.db, id).await?;
-
     db::ops::add(&state.db, &id.to_string(), 2, "{}", None).await?;
-
-    // 更新内存树
     state.tree.remove(id);
+
+    state.broadcaster.send(WsEvent::NodesChanged {
+        node_ids: vec![id.to_string()],
+    });
 
     Ok(Json(serde_json::json!({ "deleted": affected })))
 }
@@ -181,15 +213,12 @@ pub struct SearchQuery {
     pub min_rating: Option<i32>,
     pub has_rating: Option<bool>,
     pub tags: Option<String>,
-    #[allow(dead_code)]
-    pub sort: Option<String>,
 }
 
 pub async fn search(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
 ) -> AppResult<Json<Vec<ClientNode>>> {
-    // 复杂搜索（带 rating/tags 过滤）仍走 DB
     if q.min_rating.is_some() || q.has_rating.is_some() || q.tags.is_some() {
         let filter = SearchFilter {
             q: q.q,
@@ -204,8 +233,9 @@ pub async fn search(
         return Ok(Json(results));
     }
 
-    // 简单文本搜索走内存树
-    let results = state.tree.search(q.q.as_deref().unwrap_or(""));
+    let results = state
+        .tree
+        .search(q.q.as_deref().unwrap_or(""), &state.cache);
     Ok(Json(results))
 }
 
@@ -225,20 +255,15 @@ pub async fn import_dir(
     Json(req): Json<ImportRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
     let path = PathBuf::from(&req.source_path);
-    let nodes = crate::import::import_directory(&state.db, &state.cache, &path, req.parent_id).await?;
-
-    // 更新内存树
-    for node in &nodes {
-        if let Ok(Some(cn)) = db::nodes::get_by_id(&state.db, node.id).await {
-            state.tree.upsert(cn);
-        }
-        // 注册 blob mime
-        if let Some(bid) = node.blob_id {
-            if let Ok(Some(blob)) = db::blobs::find_by_id(&state.db, bid).await {
-                state.tree.set_blob_mime(bid, blob.mime);
-            }
-        }
-    }
+    let nodes = crate::import::import_directory(
+        &state.db,
+        &state.cache,
+        &state.tree,
+        &state.broadcaster,
+        &path,
+        req.parent_id,
+    )
+    .await?;
 
     Ok(Json(serde_json::json!({ "imported": nodes.len() })))
 }
@@ -248,14 +273,12 @@ pub struct PinLevelRequest {
     pub pin_level: CacheTier,
 }
 
-/// pin_level 是客户端本地状态，文件夹和文件均可设置，修改后触发后台下载
 pub async fn set_pin_level(
     State(state): State<AppState>,
     Path(id): Path<NodeId>,
     Json(req): Json<PinLevelRequest>,
 ) -> AppResult<Json<()>> {
     db::nodes::set_pin_level(&state.db, id, req.pin_level).await?;
-    // 更新内存树
     if let Ok(Some(updated)) = db::nodes::get_by_id(&state.db, id).await {
         state.tree.upsert(updated);
     }
@@ -266,9 +289,23 @@ pub async fn set_pin_level(
         let tree = state.tree.clone();
         let url = url.clone();
         let pin_state = state.pin_state.clone();
+        let broadcaster = state.broadcaster.clone();
         tokio::spawn(async move {
-            crate::pin_download::trigger_pin_download(&pool, &cache, &tree, &url, &pin_state).await;
+            crate::pin_download::trigger_pin_download(
+                &pool,
+                &cache,
+                &tree,
+                &url,
+                &pin_state,
+                &broadcaster,
+            )
+            .await;
         });
     }
+
+    state.broadcaster.send(WsEvent::NodesChanged {
+        node_ids: vec![id.to_string()],
+    });
+
     Ok(Json(()))
 }

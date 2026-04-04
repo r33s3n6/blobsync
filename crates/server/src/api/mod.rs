@@ -22,7 +22,6 @@ pub fn router(state: AppState) -> Router {
         .route("/nodes/{id}/move", post(nodes::move_node))
         .route("/nodes/{id}", delete(nodes::delete_node))
         .route("/search", get(nodes::search))
-        // 上传接口需要接收大文件，禁用 axum 默认 2MB 限制
         .route(
             "/upload",
             post(blobs::upload).layer(DefaultBodyLimit::disable()),

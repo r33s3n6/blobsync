@@ -12,6 +12,7 @@ async fn test_import_with_blob() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -23,6 +24,8 @@ async fn test_import_with_blob() {
     let created = client::import::import_directory(
         &env.client_pool,
         &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
         import_dir.path(),
         None,
     )
@@ -31,12 +34,12 @@ async fn test_import_with_blob() {
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].name, "test.txt");
 
+    // 验证 blob 已存在于客户端 DB
     let blob_id = created[0].blob_id.unwrap();
-    let cache_info = client::db::blobs::get_cache_info(&env.client_pool, blob_id)
+    let blob = client::db::blobs::find_by_id(&env.client_pool, blob_id)
         .await
         .unwrap();
-    assert!(cache_info.is_some());
-    assert!(cache_info.unwrap().has_original);
+    assert!(blob.is_some());
 }
 
 /// 导入会为每个节点生成 pending_op
@@ -49,9 +52,16 @@ async fn test_import_queues_pending_ops() {
     std::fs::write(import_dir.path().join("a.txt"), b"hello").unwrap();
     std::fs::write(import_dir.path().join("subdir/b.txt"), b"world").unwrap();
 
-    client::import::import_directory(&env.client_pool, &env.client_cache, import_dir.path(), None)
-        .await
-        .unwrap();
+    client::import::import_directory(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
+        import_dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
 
     let pending_count = client::db::ops::pending_count(&env.client_pool)
         .await
@@ -72,6 +82,7 @@ async fn test_import_update_then_sync() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -81,6 +92,8 @@ async fn test_import_update_then_sync() {
     let created = client::import::import_directory(
         &env.client_pool,
         &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
         import_dir.path(),
         None,
     )
@@ -115,6 +128,7 @@ async fn test_import_update_then_sync() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -144,6 +158,7 @@ async fn test_import_then_full_sync_blob_accessible() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -155,6 +170,8 @@ async fn test_import_then_full_sync_blob_accessible() {
     let created = client::import::import_directory(
         &env.client_pool,
         &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
         import_dir.path(),
         None,
     )
@@ -173,6 +190,7 @@ async fn test_import_then_full_sync_blob_accessible() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -198,6 +216,7 @@ async fn test_import_directory_hierarchy_sync() {
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();
@@ -206,15 +225,23 @@ async fn test_import_directory_hierarchy_sync() {
     std::fs::create_dir(import_dir.path().join("parent")).unwrap();
     std::fs::write(import_dir.path().join("parent/child.txt"), b"nested").unwrap();
 
-    client::import::import_directory(&env.client_pool, &env.client_cache, import_dir.path(), None)
-        .await
-        .unwrap();
+    client::import::import_directory(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
+        import_dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
 
     client::sync::full_sync(
         &env.client_pool,
         &env.client_cache,
         &env.client_tree,
         &env.server_url,
+        &env.broadcaster,
     )
     .await
     .unwrap();

@@ -26,10 +26,74 @@ function mediaUrl(node: ClientNode): string {
     return api.resampledUrl(node.blob_id!);
 }
 
+/** 图片加载失败时的内联占位符 */
+function ImageErrorPlaceholder({ name, reason }: { name: string; reason: 'error' | 'offline' }) {
+    return (
+        <div className="flex flex-col items-center justify-center gap-3 text-gray-500 p-8 max-w-sm">
+            {reason === 'offline' ? (
+                <svg className="w-16 h-16" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round"
+                        d="M3 3l18 18M10.585 10.586A2 2 0 0112 8m0 0a2 2 0 012 2m-2-2v.01M8.111 8.111A5 5 0 0112 7a5 5 0 015 5m-9.9-.9A9 9 0 0112 4a9 9 0 019 9" />
+                </svg>
+            ) : (
+                <svg className="w-16 h-16" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round"
+                        d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z" />
+                </svg>
+            )}
+            <span className="text-sm text-center">
+                {reason === 'offline' ? '内容未缓存（服务端不可达）' : '图片加载失败'}
+            </span>
+            <span className="text-xs text-gray-600 truncate max-w-full">{name}</span>
+        </div>
+    );
+}
+
+/** 滚动模式下的单张图片项，独立管理加载错误状态 */
+function ScrollItem({
+    img,
+    i,
+    onSelect,
+}: {
+    img: ClientNode;
+    i: number;
+    onSelect: (i: number) => void;
+}) {
+    const [error, setError] = useState(false);
+    return (
+        <div
+            data-idx={String(i)}
+            className="flex items-center justify-center bg-black min-h-[200px]"
+            onClick={() => onSelect(i)}
+        >
+            {isVideoFile(img.name) ? (
+                <video
+                    src={mediaUrl(img)}
+                    controls
+                    className="max-w-full block"
+                    preload="none"
+                />
+            ) : error ? (
+                <ImageErrorPlaceholder name={img.name} reason="error" />
+            ) : (
+                <img
+                    src={mediaUrl(img)}
+                    alt={img.name}
+                    className="max-w-full block"
+                    loading="lazy"
+                    onError={() => setError(true)}
+                />
+            )}
+        </div>
+    );
+}
+
 export function ImageViewer({ images, startIndex, onClose, onRate, onDelete }: ImageViewerProps) {
     const [index, setIndex] = useState(startIndex);
     const [mode, setMode] = useState<'page' | 'scroll'>('page');
     const scrollRef = useRef<HTMLDivElement>(null);
+    // 翻页模式下当前图片的加载状态
+    const [imgError, setImgError] = useState<'error' | 'offline' | null>(null);
 
     const current = images[index] ?? images[Math.max(0, images.length - 1)];
     const total = images.length;
@@ -37,6 +101,7 @@ export function ImageViewer({ images, startIndex, onClose, onRate, onDelete }: I
     // 外部 startIndex 变化时同步（例如删除后推进到下一张）
     useEffect(() => {
         setIndex(Math.min(startIndex, Math.max(0, images.length - 1)));
+        setImgError(null);
     }, [startIndex]);
 
     // images 缩减时确保 index 不越界
@@ -48,10 +113,12 @@ export function ImageViewer({ images, startIndex, onClose, onRate, onDelete }: I
 
     const goPrev = useCallback(() => {
         setIndex((i) => Math.max(0, i - 1));
+        setImgError(null);
     }, []);
 
     const goNext = useCallback(() => {
         setIndex((i) => Math.min(images.length - 1, i + 1));
+        setImgError(null);
     }, [images.length]);
 
     useEffect(() => {
@@ -196,12 +263,15 @@ export function ImageViewer({ images, startIndex, onClose, onRate, onDelete }: I
                             autoPlay
                             className="max-h-full max-w-full object-contain"
                         />
+                    ) : imgError ? (
+                        <ImageErrorPlaceholder name={current.name} reason={imgError} />
                     ) : (
                         <img
                             key={current.id}
                             src={mediaUrl(current)}
                             alt={current.name}
                             className="max-h-full max-w-full object-contain"
+                            onError={() => setImgError('error')}
                         />
                     )}
 
@@ -218,28 +288,7 @@ export function ImageViewer({ images, startIndex, onClose, onRate, onDelete }: I
                 // 滚动模式：图片无缝堆叠，IntersectionObserver 跟踪当前位置
                 <div ref={scrollRef} className="flex-1 overflow-y-auto">
                     {images.map((img, i) => (
-                        <div
-                            key={img.id}
-                            data-idx={String(i)}
-                            className="flex items-center justify-center bg-black min-h-[200px]"
-                            onClick={() => setIndex(i)}
-                        >
-                            {isVideoFile(img.name) ? (
-                                <video
-                                    src={mediaUrl(img)}
-                                    controls
-                                    className="max-w-full block"
-                                    preload="none"
-                                />
-                            ) : (
-                                <img
-                                    src={mediaUrl(img)}
-                                    alt={img.name}
-                                    className="max-w-full block"
-                                    loading="lazy"
-                                />
-                            )}
-                        </div>
+                        <ScrollItem key={img.id} img={img} i={i} onSelect={setIndex} />
                     ))}
                 </div>
             )}

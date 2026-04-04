@@ -1,9 +1,7 @@
 use chrono::{DateTime, Utc};
-use domain::{Blob, BlobId};
+use domain::{Blob, BlobId, VariantStatus};
 use sqlx::SqlitePool;
 use uuid::Uuid;
-
-// ---- 辅助转换 ----
 
 fn uuid_from_blob(data: Vec<u8>) -> anyhow::Result<Uuid> {
     let bytes: [u8; 16] = data
@@ -20,8 +18,6 @@ fn ts_from_millis(millis: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(millis).unwrap_or_else(|| Utc::now())
 }
 
-// ---- 行映射 ----
-
 #[derive(sqlx::FromRow)]
 struct BlobRow {
     id: Vec<u8>,
@@ -29,6 +25,8 @@ struct BlobRow {
     size_bytes: i64,
     mime: String,
     ext: String,
+    thumbnail_status: i32,
+    resampled_status: i32,
     created_at: i64,
 }
 
@@ -40,23 +38,25 @@ impl BlobRow {
             size_bytes: self.size_bytes,
             mime: self.mime,
             ext: self.ext,
+            thumbnail_status: VariantStatus::from_i32(self.thumbnail_status),
+            resampled_status: VariantStatus::from_i32(self.resampled_status),
             created_at: ts_from_millis(self.created_at),
         })
     }
 }
 
-// ---- 操作 ----
-
 pub async fn insert(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO blobs (id, content_hash, size_bytes, mime, ext, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO blobs (id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(blob.id.0.as_bytes().as_slice())
     .bind(&blob.content_hash)
     .bind(blob.size_bytes)
     .bind(&blob.mime)
     .bind(&blob.ext)
+    .bind(blob.thumbnail_status as i32)
+    .bind(blob.resampled_status as i32)
     .bind(ts_to_millis(blob.created_at))
     .execute(pool)
     .await?;
@@ -84,4 +84,32 @@ pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<Blob>> {
         .fetch_all(pool)
         .await?;
     rows.into_iter().map(|r| r.into_blob()).collect()
+}
+
+/// 设置缩略图状态（变体生成完成或确认不可能时调用）
+pub async fn set_thumbnail_status(
+    pool: &SqlitePool,
+    id: BlobId,
+    status: VariantStatus,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE blobs SET thumbnail_status = ? WHERE id = ?")
+        .bind(status as i32)
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 设置 resampled 状态
+pub async fn set_resampled_status(
+    pool: &SqlitePool,
+    id: BlobId,
+    status: VariantStatus,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE blobs SET resampled_status = ? WHERE id = ?")
+        .bind(status as i32)
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
 }

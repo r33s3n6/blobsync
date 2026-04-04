@@ -6,10 +6,10 @@ use sqlx::SqlitePool;
 use crate::cache::BlobCache;
 use crate::db;
 use crate::tree::NodeTree;
+use crate::ws::{Broadcaster, WsEvent};
 
 // ---- 数据类型 ----
 
-/// Bootstrap 响应
 #[derive(Debug, Deserialize)]
 pub struct BootstrapResponse {
     pub nodes: Vec<Node>,
@@ -17,7 +17,6 @@ pub struct BootstrapResponse {
     pub latest_seq: i64,
 }
 
-/// 增量变更条目
 #[derive(Debug, Deserialize)]
 pub struct ChangeItem {
     pub seq: i64,
@@ -33,12 +32,10 @@ pub struct ChangesResponse {
     pub latest_seq: i64,
     pub global_latest_seq: i64,
     pub has_more: bool,
-    /// 此批次涉及的 blob 元数据（服务端新上传的文件）
     #[serde(default)]
     pub blobs: Vec<Blob>,
 }
 
-/// Push 操作
 #[derive(Debug, Serialize)]
 pub struct PushOp {
     pub op_id: String,
@@ -66,7 +63,6 @@ pub struct PushResponse {
     pub results: Vec<PushResultItem>,
 }
 
-/// 同步摘要
 #[derive(Debug, Serialize)]
 pub struct SyncSummary {
     pub synced_nodes: i64,
@@ -74,17 +70,12 @@ pub struct SyncSummary {
     pub pending_ops: i64,
     pub server_connected: bool,
     pub thumbnails_downloaded: i64,
-    /// 服务端有更新的变更数（用于提示用户还有内容未同步）
     pub remote_pending: i64,
-    /// pin 要求未满足的文件数（正在下载或等待下载）
     pub pin_downloads_pending: i64,
-    /// 是否正在执行 pin 下载
     pub pin_downloading: bool,
 }
 
-/// 共享 HTTP 客户端（连接复用）
 fn http_client() -> reqwest::Client {
-    // 使用全局单例避免每次创建新连接
     use std::sync::OnceLock;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -99,41 +90,44 @@ fn http_client() -> reqwest::Client {
         .clone()
 }
 
-// ---- 全量同步（bootstrap） ----
+// ---- Bootstrap ----
 
 pub async fn bootstrap(
     pool: &SqlitePool,
     _cache: &BlobCache,
     tree: &NodeTree,
     server_url: &str,
+    broadcaster: &Broadcaster,
 ) -> anyhow::Result<SyncSummary> {
+    tracing::info!("开始 bootstrap，正在从服务端拉取全量快照");
     let url = format!("{}/api/bootstrap/tree", server_url.trim_end_matches('/'));
     let client = http_client();
     let resp: BootstrapResponse = client.get(&url).send().await?.json().await?;
+    tracing::info!(
+        nodes = resp.nodes.len(),
+        blobs = resp.blobs.len(),
+        latest_seq = resp.latest_seq,
+        "bootstrap 快照拉取完成"
+    );
 
     let mut node_count = 0i64;
     let mut blob_count = 0i64;
 
-    // 写入 blob 元数据
     for blob in &resp.blobs {
         db::blobs::upsert_from_server(pool, blob).await?;
         blob_count += 1;
     }
 
-    // 写入节点
     for node in &resp.nodes {
         db::nodes::upsert_from_server(pool, node).await?;
         node_count += 1;
     }
 
-    // 保存同步游标
     set_sync_state(pool, "sync_seq", &resp.latest_seq.to_string()).await?;
     set_sync_state(pool, "bootstrap_done", "true").await?;
 
-    // 缩略图按需加载：WebUI 请求时从服务端拉取并缓存，不再全量下载
-
-    // 刷新内存树
     reload_tree(pool, tree).await;
+    broadcaster.send(WsEvent::SyncCompleted);
 
     let pending = db::ops::pending_count(pool).await?;
 
@@ -156,29 +150,36 @@ pub async fn incremental_pull(
     cache: &BlobCache,
     tree: &NodeTree,
     server_url: &str,
+    broadcaster: &Broadcaster,
 ) -> anyhow::Result<SyncSummary> {
     let client = http_client();
     let base_url = server_url.trim_end_matches('/');
 
-    // 读取当前同步游标
     let current_seq = get_sync_state(pool, "sync_seq")
         .await?
         .unwrap_or("0".into())
         .parse::<i64>()
         .unwrap_or(0);
 
-    // 如果从未 bootstrap，先做全量
     let bootstrapped = get_sync_state(pool, "bootstrap_done").await?;
     if bootstrapped.as_deref() != Some("true") {
-        return bootstrap(pool, cache, tree, server_url).await;
+        return bootstrap(pool, cache, tree, server_url, broadcaster).await;
     }
 
+    tracing::info!(since = current_seq, "开始增量同步");
     let mut total_nodes = 0i64;
     let mut since = current_seq;
 
     loop {
         let url = format!("{base_url}/api/sync/changes?since={since}&limit=500");
         let resp: ChangesResponse = client.get(&url).send().await?.json().await?;
+        tracing::debug!(
+            changes = resp.changes.len(),
+            blobs = resp.blobs.len(),
+            latest_seq = resp.latest_seq,
+            has_more = resp.has_more,
+            "拉取增量变更"
+        );
 
         for change in &resp.changes {
             if let Some(ref node) = change.node {
@@ -187,7 +188,6 @@ pub async fn incremental_pull(
             }
         }
 
-        // 保存此批次携带的 blob 元数据（增量同步中新上传的文件）
         for blob in &resp.blobs {
             db::blobs::upsert_from_server(pool, blob).await?;
         }
@@ -200,10 +200,16 @@ pub async fn incremental_pull(
         }
     }
 
-    // 刷新内存树
     reload_tree(pool, tree).await;
+    broadcaster.send(WsEvent::SyncCompleted);
 
     let pending = db::ops::pending_count(pool).await?;
+    tracing::info!(
+        synced_nodes = total_nodes,
+        seq = since,
+        pending_ops = pending,
+        "增量同步完成"
+    );
     Ok(SyncSummary {
         synced_nodes: total_nodes,
         synced_blobs: 0,
@@ -216,10 +222,8 @@ pub async fn incremental_pull(
     })
 }
 
-// ---- 上传本地 blob 到服务端（在 push_changes 之前调用）----
+// ---- Push blobs ----
 
-/// 将所有 needs_upload=1 的本地 blob 推送到服务端。
-/// 使用 PUT /api/blobs/{id} 接口，幂等安全。
 pub async fn push_blobs(
     pool: &SqlitePool,
     cache: &BlobCache,
@@ -261,12 +265,9 @@ pub async fn push_blobs(
     Ok(count)
 }
 
-// ---- Push 本地变更到服务端 ----
+// ---- Push changes ----
 
-pub async fn push_changes(
-    pool: &SqlitePool,
-    server_url: &str,
-) -> anyhow::Result<i64> {
+pub async fn push_changes(pool: &SqlitePool, server_url: &str) -> anyhow::Result<i64> {
     let client = http_client();
     let base_url = server_url.trim_end_matches('/');
 
@@ -281,7 +282,8 @@ pub async fn push_changes(
             op_id: op.op_id.clone(),
             entity_id: op.entity_id.clone(),
             op_type: op.op_type,
-            payload: serde_json::from_str(&op.payload).unwrap_or(serde_json::Value::Object(Default::default())),
+            payload: serde_json::from_str(&op.payload)
+                .unwrap_or(serde_json::Value::Object(Default::default())),
             base_version: op.base_version,
         })
         .collect();
@@ -296,7 +298,6 @@ pub async fn push_changes(
         .await?;
 
     let mut success_count = 0i64;
-    // 建立 op_id → entity_id 映射，用于回写 sync_status
     let op_entity_map: std::collections::HashMap<&str, &str> = pending
         .iter()
         .map(|op| (op.op_id.as_str(), op.entity_id.as_str()))
@@ -305,7 +306,6 @@ pub async fn push_changes(
     for result in &resp.results {
         if result.ok {
             db::ops::mark_done(pool, &result.op_id).await?;
-            // push 成功后回写本地 sync_status
             if let Some(&entity_id) = op_entity_map.get(result.op_id.as_str()) {
                 if let Ok(node_id) = entity_id.parse::<domain::NodeId>() {
                     db::nodes::set_sync_status(pool, node_id).await?;
@@ -313,12 +313,7 @@ pub async fn push_changes(
             }
             success_count += 1;
         } else {
-            tracing::warn!(
-                "push op {} failed: {:?}",
-                result.op_id,
-                result.error
-            );
-            // 冲突时丢弃本地变更，重置 sync_status 以便下次 pull 覆盖
+            tracing::warn!("push op {} failed: {:?}", result.op_id, result.error);
             db::ops::mark_done(pool, &result.op_id).await?;
             if let Some(&entity_id) = op_entity_map.get(result.op_id.as_str()) {
                 if let Ok(node_id) = entity_id.parse::<domain::NodeId>() {
@@ -332,84 +327,103 @@ pub async fn push_changes(
     Ok(success_count)
 }
 
-// ---- 双向同步（完整流程） ----
+// ---- Full sync ----
 
 pub async fn full_sync(
     pool: &SqlitePool,
     cache: &BlobCache,
     tree: &NodeTree,
     server_url: &str,
+    broadcaster: &Broadcaster,
 ) -> anyhow::Result<SyncSummary> {
-    // 1. 先上传本地 blob，确保服务端有数据，再推送节点 ops 不会出现 "node not found"
     let blobs_uploaded = push_blobs(pool, cache, server_url).await.unwrap_or(0);
     if blobs_uploaded > 0 {
         tracing::info!("uploaded {blobs_uploaded} local blobs to server");
     }
 
-    // 2. 推送本地节点变更（create/update/delete/move）
     let pushed = push_changes(pool, server_url).await.unwrap_or(0);
     tracing::info!("pushed {pushed} operations");
 
-    // 3. 拉取服务端变更
-    let summary = incremental_pull(pool, cache, tree, server_url).await?;
+    let summary = incremental_pull(pool, cache, tree, server_url, broadcaster).await?;
 
     Ok(summary)
 }
 
 // ---- 按需下载 ----
 
-/// 按需下载指定 blob 的 resampled 版本
-/// 仅支持图片（mime 以 image/ 开头），非图片直接返回 false
 pub async fn download_resampled(
-    pool: &SqlitePool,
     cache: &BlobCache,
     server_url: &str,
     blob: &Blob,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     if !blob.mime.starts_with("image/") {
-        // 非图片类型无 resampled，不视为失败
-        return Ok(false);
+        return Ok(());
     }
     if cache.has_resampled(&blob.content_hash) {
-        db::blobs::mark_has_resampled(pool, blob.id).await?;
-        return Ok(true);
+        return Ok(());
     }
     let client = http_client();
     let base_url = server_url.trim_end_matches('/');
     let url = format!("{base_url}/api/blobs/{}/resampled", blob.id);
+    tracing::debug!(blob_id = %blob.id, mime = %blob.mime, "开始下载 resampled");
     let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        return Ok(false);
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::warn!(
+            blob_id = %blob.id,
+            mime = %blob.mime,
+            hash = %blob.content_hash,
+            status = %status,
+            "下载 resampled 失败，服务端返回非成功状态"
+        );
+        return Err(anyhow::anyhow!(
+            "resampled 下载失败 blob={} status={}",
+            blob.id,
+            status
+        ));
     }
     let data = resp.bytes().await?;
-    cache.store_resampled_data(&data, &blob.content_hash).await?;
-    db::blobs::mark_has_resampled(pool, blob.id).await?;
-    Ok(true)
+    cache
+        .store_resampled_data(&data, &blob.content_hash)
+        .await?;
+    tracing::debug!(blob_id = %blob.id, bytes = data.len(), "resampled 下载完成");
+    Ok(())
 }
 
-/// 按需下载指定 blob 的原始内容（带 hash 校验）
 pub async fn download_original(
-    pool: &SqlitePool,
     cache: &BlobCache,
     server_url: &str,
     blob: &Blob,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     if cache.has_blob(&blob.content_hash) {
-        db::blobs::mark_has_original(pool, blob.id).await?;
-        return Ok(true);
+        return Ok(());
     }
     let client = http_client();
     let base_url = server_url.trim_end_matches('/');
     let url = format!("{base_url}/api/blobs/{}", blob.id);
+    tracing::debug!(blob_id = %blob.id, mime = %blob.mime, "开始下载原始 blob");
     let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        return Ok(false);
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::warn!(
+            blob_id = %blob.id,
+            mime = %blob.mime,
+            hash = %blob.content_hash,
+            status = %status,
+            "下载原始 blob 失败，服务端返回非成功状态"
+        );
+        return Err(anyhow::anyhow!(
+            "原始 blob 下载失败 blob={} status={}",
+            blob.id,
+            status
+        ));
     }
     let data = resp.bytes().await?;
-    // 校验 hash，防止网络损坏或服务端返回错误文件
-    cache.store_blob_downloaded(&data, &blob.content_hash).await?;
-    db::blobs::mark_has_original(pool, blob.id).await?;
-    Ok(true)
+    cache
+        .store_blob_downloaded(&data, &blob.content_hash)
+        .await?;
+    tracing::info!(blob_id = %blob.id, bytes = data.len(), "原始 blob 下载完成");
+    Ok(())
 }
 
 // ---- 状态查询 ----
@@ -424,7 +438,6 @@ pub async fn status(pool: &SqlitePool, server_url: Option<&str>) -> anyhow::Resu
         let client = http_client();
         let base_url = url.trim_end_matches('/');
 
-        // 检查服务器连接
         if client
             .get(format!("{base_url}/api/nodes/roots"))
             .timeout(std::time::Duration::from_secs(3))
@@ -434,7 +447,6 @@ pub async fn status(pool: &SqlitePool, server_url: Option<&str>) -> anyhow::Resu
         {
             connected = true;
 
-            // 检查是否有未拉取的远端变更
             let current_seq = get_sync_state(pool, "sync_seq")
                 .await?
                 .unwrap_or("0".into())
@@ -443,10 +455,8 @@ pub async fn status(pool: &SqlitePool, server_url: Option<&str>) -> anyhow::Resu
             let bootstrapped = get_sync_state(pool, "bootstrap_done").await?;
 
             if bootstrapped.as_deref() != Some("true") {
-                // 从未 bootstrap，标记为有远端内容待同步
-                remote_pending = -1; // 特殊值，表示需要初始同步
+                remote_pending = -1;
             } else {
-                // 通过增量接口获取全局最新 seq
                 let changes_url =
                     format!("{base_url}/api/sync/changes?since={current_seq}&limit=0");
                 if let Ok(resp) = client
@@ -498,29 +508,16 @@ async fn set_sync_state(pool: &SqlitePool, key: &str, value: &str) -> anyhow::Re
 }
 
 async fn get_sync_state(pool: &SqlitePool, key: &str) -> anyhow::Result<Option<String>> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM sync_state WHERE key = ?")
-            .bind(key)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM sync_state WHERE key = ?")
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(|(v,)| v))
 }
 
-/// 从 DB 重新加载内存树（同步完成后调用）
+/// 从 DB 重新加载内存树
 async fn reload_tree(pool: &SqlitePool, tree: &NodeTree) {
     let nodes = db::nodes::list_all(pool).await.unwrap_or_default();
-    let blob_rows = db::blobs::list_all_with_cache(pool).await.unwrap_or_default();
-    let blob_infos: Vec<(domain::BlobId, crate::tree::BlobInfo)> = blob_rows
-        .into_iter()
-        .map(|(blob, cache)| {
-            let info = crate::tree::BlobInfo {
-                mime: blob.mime,
-                has_original: cache.has_original,
-                has_resampled: cache.has_resampled,
-                has_thumbnail: cache.has_thumbnail,
-            };
-            (blob.id, info)
-        })
-        .collect();
+    let blob_infos = db::blobs::list_all_for_tree(pool).await.unwrap_or_default();
     tree.load(nodes, blob_infos);
 }

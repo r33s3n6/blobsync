@@ -1,6 +1,7 @@
 mod blobs;
 mod nodes;
 mod sync_api;
+mod ws_handler;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post};
@@ -11,7 +12,7 @@ use crate::AppState;
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
-        // 节点操作
+        // 节点
         .route("/nodes/roots", get(nodes::list_roots))
         .route("/nodes/{id}", get(nodes::get_node))
         .route("/nodes/{id}/children", get(nodes::list_children))
@@ -23,7 +24,7 @@ pub fn router(state: AppState) -> Router {
         // 搜索和标签
         .route("/search", get(nodes::search))
         .route("/tags", get(nodes::list_tags))
-        // blob、缩略图和 resampled
+        // blob
         .route("/blobs/{id}", get(blobs::download))
         .route("/blobs/{id}/thumbnail", get(blobs::thumbnail))
         .route("/blobs/{id}/resampled", get(blobs::resampled))
@@ -31,7 +32,9 @@ pub fn router(state: AppState) -> Router {
         .route("/import", post(nodes::import_dir))
         // 同步
         .route("/sync/trigger", post(sync_api::trigger_sync))
-        .route("/sync/status", get(sync_api::sync_status));
+        .route("/sync/status", get(sync_api::sync_status))
+        // WebSocket
+        .route("/ws", get(ws_handler::ws_upgrade));
 
     Router::new()
         .nest("/api", api)

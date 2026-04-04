@@ -6,6 +6,7 @@ pub mod import;
 pub mod pin_download;
 pub mod sync;
 pub mod tree;
+pub mod ws;
 
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ pub struct AppState {
     pub tree: tree::NodeTree,
     pub server_url: Option<String>,
     pub pin_state: pin_download::PinDownloadState,
+    pub broadcaster: ws::Broadcaster,
 }
 
 /// 客户端配置

@@ -1,192 +1,246 @@
 # Architecture
 
-## 整体架构
+## 总体架构
 
-三层结构：**Server** → **Client** → **Client WebUI**。
-
-- **Server**：云端持久化，全量数据源，提供同步 API。
-- **Client**：本地 Rust 二进制，投影数据库 + 三级 blob 缓存 + 双向同步引擎，提供本地 HTTP API。
-- **Client WebUI**：React SPA，连接本地 Client，离线可用。
+这是我们开发过程中的架构，server - client - webui
+但我们最终希望client可以被部署为ios app, 所以请在设计中加以考虑
 
 ```
 ┌─────────────────────────────────┐
-│  Client WebUI (React+Tailwind)  │
+│  Client WebUI (React+Tailwind)  │  ← WebSocket 实时推送
 │       localhost:5174            │
 └────────────┬────────────────────┘
-             │  HTTP /api
+             │  HTTP + WebSocket
 ┌────────────▼────────────────────┐
 │  Client (Rust)                  │
-│  - 本地 SQLite 投影数据库       │
-│  - 三级缓存 (thumbs/resampled/ │
-│    blobs)                       │
-│  - 双向同步引擎 (push+pull)    │
+│  - SQLite 投影 DB（仅 facts）   │
+│  - Blob 缓存（文件系统即真相）  │
+│  - 同步引擎 + Pin 下载          │
 │       localhost:3001            │
 └────────────┬────────────────────┘
-             │  HTTP /api (reqwest, 连接复用)
+             │  HTTP
 ┌────────────▼────────────────────┐
 │  Server (Rust)                  │
-│  - SQLite 完整数据库 + change_log│
-│  - blob 存储 + 变体生成         │
+│  - SQLite 权威 DB + change_log  │
+│  - Blob 存储 + 变体生成         │
 │       0.0.0.0:3000              │
 └─────────────────────────────────┘
 ```
+
+## 核心原则
+
+### Fact vs 缓存
+- DB 只存 fact（不可从其他数据推导的信息）
+- 可推导的状态在运行时计算：
+  - 本地 content_tier → 扫描文件系统得知
+  - effective_pin → 遍历祖先链
+  - folder cover → 按排序方式取第一张图
+  - 本地缩略图/resampled 可用性 → 文件系统
+- 但是，考虑到文件较多时，启动时扫描慢，我们可以适当挂一些内容到数据库或另外的持久存储中
+  - 例如 content_tier 需要扫描所有文件
+  - 不过我们也可以使用lazy cache的方式，避免数据库存储，你可以自由设计
+
+### Blob 是内容的最小单位
+- 所有缓存属性挂在 blob 上，不挂在 node 上
+- 多个 node 可指向同一个 blob，状态天然一致
+- 变体路径从 content_hash 确定性推导，无需额外存储
+
+### 网络不可靠
+- 下载后校验 content_hash
+- 上传时服务端校验 content_hash
+- 失败重试 + 指数退避
+- 部分同步不丢失进度（sync_seq 逐批保存）
+- 不能期待网速很快，连接很快，尽量复用连接，减小传输来回
+
 
 ## 模块结构
 
 ```
 crates/
-├── domain/     # 纯类型，零 IO 依赖
-├── server/     # 云端 HTTP API + SQLite + blob 存储 + 变体生成
-└── client/     # 本地客户端：投影 DB + 三级缓存 + 双向同步 + 本地 API
-client-webui/   # React + Vite + Tailwind（连接本地 client）
+├── domain/     # 纯类型，零 IO
+├── server/     # 云端: HTTP API + SQLite + blob 存储 + 变体生成
+└── client/     # 本地: 投影 DB + 文件缓存 + 同步引擎 + 本地 API + WebSocket
+client-webui/   # React SPA，WebSocket 实时更新
 ```
 
 ### domain
 
-纯领域类型，不依赖任何运行时。
+纯领域类型，不依赖任何运行时或 IO。
 
-- **ID**: `NodeId`, `BlobId`，基于 UUID v7（时间有序 + 全局唯一）
-- **Node**: 统一 folder 和 file 的核心实体，通过 `NodeType` 区分
-- **Blob**: 独立内容对象，content_hash 去重。含 `ext`（文件扩展名）、`thumbnail_key`、`resampled_key`
-- **同步枚举**:
-  - `SyncStatus`: Synced / LocalOnly / Modified / PendingDelete
-  - `CacheTier`: None / Resampled / Full —— 统一枚举，同时用于 `content_tier`（实际缓存级别）和 `pin_level`（期望最低级别）。pin_level 为 None 时表示"继承父级"，根节点默认无 pin。深层设置覆盖浅层
-- **排序**: `sort_nodes()` 纯函数，文件夹始终在前
+- `NodeId`, `BlobId`: UUID v7（时间有序 + 全局唯一）
+- `Node`: id, parent_id, name, node_type, blob_id, sort_order, remark, tags, rating, version, deleted, created_at, updated_at
+- `Blob`: id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, created_at
+  - `storage_key()`, `thumbnail_key()`, `resampled_key()` 从 content_hash 确定性推导
+  - `thumbnail_status`/`resampled_status`: 三值状态 `VariantStatus`
+    - `None(0)`: 不可能生成（MIME 类型不支持）
+    - `Pending(1)`: 等待生成（已排队或后台任务尚未完成）
+    - `Done(2)`: 已生成
+  - 初始值由 MIME 类型决定：image/* → Pending/Pending，video/* → Pending/None，其他 → None/None
+- `SyncStatus`: Synced / LocalOnly / Modified / PendingDelete
+- `CacheTier`: None / Resampled / Full
+  - 用于 `pin_level`（期望保留级别）和运行时 `content_tier`（实际缓存级别）
+  - pin_level=None 表示"继承父级"，根节点默认无 pin
+- `SortOrder`: 排序方式枚举
+- `sort_nodes()`: 纯排序函数（文件夹始终在前）
 
 ### server
 
-云端 HTTP API 服务 + 数据持久化。
-
-- 框架: axum + tokio
-- 数据库: SQLite (sqlx, embedded migrations)
-  - ID 列: BLOB (16 字节 UUID v7 原始字节)
-  - 时间戳列: INTEGER (Unix 毫秒 i64)
-- **change_log**: 每次节点增删改移写入变更序列，支持增量同步
-- **Blob 存储**: 文件系统 content-hash 二级目录寻址
-- **变体生成**: 上传/导入时**后台任务**自动预生成 thumbnail (300px 长边, 保持纵横比, WebP) 和 resampled (1280px 长边, WebP)
-  - 图片: image crate 在阻塞线程中生成；thumbnail 使用 `resize`（保持纵横比），不做方形裁剪
-  - 视频: 通过 ffmpeg CLI 提取第 1 秒画面生成缩略图
-  - 生成在 `tokio::spawn` 后台任务中，不阻塞上传/同步响应
-- 同步 API: bootstrap（全量快照）+ 增量拉取 + push 推送
+- **DB**: nodes, blobs, change_log
+- **Blob 存储**: content-hash 二级目录寻址
+- **变体生成**: 后台任务。图片 → thumbnail(300px WebP) + resampled(1280px WebP)；视频 → 仅 thumbnail(ffmpeg)；其他 → 无变体。完成后标记 blobs.thumbnail_status/resampled_status = Done
+- **按需生成**: 客户端请求缩略图/resampled 时，服务端如尚未生成则当场生成（与后台任务幂等，无 race 问题）
+- **API**: 节点 CRUD, 目录导入, blob 上传/下载/变体, bootstrap 全量快照, 增量变更, push
+- **Bootstrap 响应**: 包含 nodes + blobs（含 thumbnail_status/resampled_status）+ latest_seq
+- **增量变更响应**: 包含 change entries + 相关 blobs
 
 ### client
 
-本地 Rust 客户端，核心组件。
+**投影 DB（仅 facts）**:
+- `nodes`: server 结构 + sync_status, pin_level（本地状态）
+- `blobs`: id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, needs_upload, created_at
+  - `thumbnail_status`/`resampled_status`: 从服务端同步的三值状态
+  - 客户端逻辑：status=None → 不尝试获取；Pending/Done → 缺少时直接向服务端请求
+  - 本地缓存状态 **不存 DB**，从文件系统推导
+- `pending_ops`: 离线操作队列
+- `sync_state`: key-value（sync_seq, bootstrap_done）
 
-- **投影数据库**: SQLite，与 server 结构一致 + content_tier/pin_level 扩展
-  - ID 列: BLOB (16 字节)，时间戳列: INTEGER (i64 毫秒)
-- **内存节点树** (`NodeTree`):
-  - 启动时从 DB 加载全部活跃节点到 `HashMap<NodeId, ClientNode>`
-  - children 索引 `HashMap<Option<NodeId>, Vec<NodeId>>`，O(1) 查子节点
-  - blob mime 缓存 + 缩略图可用性索引
-  - 文件夹封面在内存中计算，无 N+1 查询
-  - `effective_pin_level(id)`: 向上遍历祖先链计算有效 pin（None=继承父级）
-  - `list_pin_unsatisfied()`: 扫描所有文件节点，找出 effective_pin > content_tier 的
-  - 读操作全部从内存返回（`std::sync::RwLock`），写操作 write-through 到 DB 后更新内存
-  - 同步完成后重新加载
-- **三级 blob 缓存**:
-  - `thumbs/` — 缩略图 (300px max, WebP)
-  - `resampled/` — 1280px 长边 WebP，云端 pin 默认拉取此级别
-  - `blobs/` — 原始文件，本地导入自动保留
-- **懒加载缩略图**: 客户端不在 bootstrap 时全量下载。thumbnail/resampled 端点缓存未命中时透明代理服务端（服务端已预生成）
-- **封面图**: 文件夹封面由内存树 `compute_cover()` 计算，始终尝试请求缩略图 URL（让客户端/服务端按需处理）
-- **导入**: 扫描本地目录，创建节点 + blob + 缩略图 + resampled，标记 CacheTier::Full（content_tier 和 pin_level 均设为 Full）
-- **双向同步引擎**:
-  - `bootstrap()` — 全量拉取（仅元数据，不下载缩略图）
-  - `incremental_pull()` — 基于 change_log seq 增量拉取
-  - `push_changes()` — 推送 pending_ops 到服务端
-  - `full_sync()` — push → pull 完整流程
-  - `download_resampled()` / `download_original()` — 按需下载内容
-  - `status()` — 查询同步状态，包括检测服务端是否有未拉取变更（remote_pending）
-- **Pin 下载引擎** (`pin_download`):
-  - 后台循环任务，周期性扫描 `list_pin_unsatisfied()` 并逐个下载
-  - 启动时自动恢复未完成的下载（上次断网/关闭导致的）
-  - 网络失败时指数退避重试（5s → 120s）
-  - `PinDownloadState`: 共享原子计数器，追踪 pending 数量和 active 状态
-  - `trigger_pin_download()`: 设置 pin 或同步完成后立即触发一次扫描
-- **HTTP 客户端**: reqwest + 连接池复用（OnceLock 单例）
-- **本地 API**: axum HTTP 服务，供 client-webui 调用
+**BlobCache（文件系统即真相）**:
+- 三个目录: `cache/thumbs/`, `cache/resampled/`, `cache/blobs/`
+- 启动时扫描文件系统，构建 `HashMap<String, LocalCacheState>`（keyed by content_hash）
+- 下载文件后更新内存 map
+- 崩溃恢复：重启时文件系统扫描自动恢复正确状态
+- 所有 blob 下载校验 content_hash
+
+**NodeTree（内存索引）**:
+- `HashMap<NodeId, ClientNode>` + `HashMap<Option<NodeId>, Vec<NodeId>>` + blob 信息
+- 读操作 O(1)，写操作 write-through
+- 节点 enrichment 包含计算字段：content_tier, effective_pin, cover_blob_id, pin_satisfied
+- content_tier 从 BlobCache 内存 map 查询
+
+**同步引擎**:
+- `bootstrap()`: 全量拉取 nodes + blobs，存 DB，重建内存
+- `incremental_pull()`: 基于 change_log seq 分页拉取，携带 blob 元数据
+- `push_blobs()`: 上传 needs_upload 的本地 blob
+- `push_changes()`: 推送 pending_ops，冲突时 server-wins
+- `full_sync()`: push_blobs → push_changes → incremental_pull
+- 所有网络操作：失败重试 + 指数退避
+
+**Pin 下载**:
+- 后台循环，扫描 pin_unsatisfied（effective_pin > content_tier 的文件）
+- 图片 pin=Resampled 且服务端 resampled_status!=None → 下载 resampled
+- 图片 pin=Resampled 但服务端 resampled_status=None → 下载 original
+- 非图片或 pin=Full → 下载 original
+- 网络失败指数退避（5s → 120s）
+
+**WebSocket 事件推送** (`/api/ws`):
+- `nodes_changed { node_ids }`: 节点变更
+- `sync_completed { summary }`: 同步完成
+- `blob_cached { blob_id, tier }`: blob 下载到本地
+- `pin_progress { pending, active }`: pin 下载进度
 
 ### client-webui
 
-React 18 + TypeScript + Tailwind CSS SPA。连接本地 client（localhost:3001）。
+React 18 + TypeScript + Tailwind CSS
 
-- 画廊网格、图片浏览器、元数据编辑、搜索、导入、同步触发
-- 同步完成 toast 通知，工具栏显示远端待拉取变更数
-- 排序切换自动持久化到当前文件夹的 sort_order
-- 同步状态 badge：绿色=有本地内容，灰色=仅远端（未 pin），蓝色=已 pin 待下载
+- WebSocket 连接 `/api/ws`，接收实时事件
+- 事件驱动更新：收到 nodes_changed → 刷新相关节点列表
+- 收到 blob_cached → 更新缓存状态指示灯
+- 收到 sync_completed → 刷新当前视图
+- 不再依赖手动刷新或计时器轮询
 
-## 关键决策
+## 数据库
 
-### 三级内容模型
+### Server
 
-| 级别       | 格式  | 用途                     | 生成时机          |
-|------------|-------|--------------------------|-------------------|
-| thumbnail  | WebP  | 文件夹封面、列表预览      | 上传/导入时自动生成 |
-| resampled  | WebP  | 默认查看、云端 pin 默认级 | 上传/导入时自动生成 |
-| original   | 原始  | 完整源文件                | 不变换             |
+```sql
+CREATE TABLE nodes (
+    id BLOB PRIMARY KEY,
+    parent_id BLOB REFERENCES nodes(id),
+    name TEXT NOT NULL,
+    node_type INTEGER NOT NULL,
+    blob_id BLOB REFERENCES blobs(id),
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    remark TEXT,
+    tags TEXT NOT NULL DEFAULT '[]',
+    rating INTEGER,
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 
-- 图片：thumbnail + resampled 均自动生成
-- 视频：仅生成 thumbnail（通过 ffmpeg 提取帧），无 resampled
-- 其他类型：不生成变体
-- Blob 记录 `ext` 字段（文件扩展名），不可变更
+CREATE TABLE blobs (
+    id BLOB PRIMARY KEY,
+    content_hash TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    thumbnail_status INTEGER NOT NULL DEFAULT 0,  -- 0=none, 1=pending, 2=done
+    resampled_status INTEGER NOT NULL DEFAULT 0,  -- 0=none, 1=pending, 2=done
+    created_at INTEGER NOT NULL
+);
 
-### 存储格式优化
+CREATE TABLE change_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id BLOB NOT NULL,
+    change_type INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+);
+```
 
-SQLite 中 UUID 存储为 BLOB (16 字节) 而非 TEXT (36 字节)，时间戳存储为 INTEGER (i64 毫秒) 而非 TEXT。
-原因：减少存储空间、避免 UTF-8 文本比较开销、消除解析 overhead（域层仍使用 `Uuid` 和 `DateTime<Utc>`，转换只在 DB 边界发生）。
+### Client
 
-### 懒加载缩略图
+```sql
+CREATE TABLE nodes (
+    id BLOB PRIMARY KEY,
+    parent_id BLOB,
+    name TEXT NOT NULL,
+    node_type INTEGER NOT NULL,
+    blob_id BLOB,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    remark TEXT,
+    tags TEXT NOT NULL DEFAULT '[]',
+    rating INTEGER,
+    version INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    sync_status INTEGER NOT NULL DEFAULT 0,
+    pin_level INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 
-缩略图不在 bootstrap 阶段批量下载，改为客户端 thumbnail 端点在缓存未命中时从服务端透明代理。
-原因：首次同步更快，只下载用户实际浏览的内容。
+CREATE TABLE blobs (
+    id BLOB PRIMARY KEY,
+    content_hash TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    thumbnail_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
+    resampled_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
+    needs_upload INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
 
-### 内存节点树
+CREATE TABLE pending_ops (
+    op_id TEXT PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    op_type INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    base_version INTEGER,
+    status INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
 
-客户端维护 `NodeTree`（`RwLock<TreeData>`），读操作不走 DB：
-- 消除 N+1 问题（封面查询、缩略图检查）
-- list_roots / list_children / get / search 全为 O(1)/O(k)
-- write-through：DB 先更新，成功后更新内存
-- 同步完成后完整重载
+CREATE TABLE sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+```
 
-### 本地导入 vs 云端 pin
+## API
 
-- 本地导入：content_tier=Full, pin_level=Full（保留原始副本）
-- 云端 pin：默认 pin_level=None（继承父级，根默认=无 pin），可提升为 Resampled 或 Full
-- 文件夹 pin_level 作为子节点的继承基准，深层设置覆盖浅层
-- 设置 pin 后自动触发后台下载，启动时自动恢复
-
-### Node 统一模型
-
-folder 和 file 同表，`node_type` 区分。
-- folder: `sort_order`、`pin_level`（作为子节点默认 pin 级别）
-- file: `blob_id`、`content_tier`、`pin_level`
-- 共享: `remark`, `tags`, `rating`, `pin_level`
-
-### Blob 独立
-
-Blob 与 Node 解耦，content_hash 去重。
-存储路径: `blobs/ab/cd/abcdef...`
-变体存储: `thumbnail_key` 和 `resampled_key` 指向独立路径。
-
-### 变更追踪
-
-- 服务端 `change_log` 表：每次 insert/update/delete/move 写入 seq（自增），记录 node_id + change_type + version
-- 客户端 `pending_ops` 表：本地操作排队，push 时发送到服务端
-- 增量同步：客户端维护 `sync_seq` 游标，只拉取 seq > 游标 的变更
-
-### 版本冲突
-
-Push 时携带 `base_version`，服务端检查版本一致性。冲突时返回 conflict_version。
-客户端处理冲突策略：**服务端优先**。冲突的 op 标记完成，本地 sync_status 重置为 Synced，后续 pull 覆盖本地数据。
-
-### 软删除
-
-Node 通过 `deleted` 标记，不物理移除。递归删除时为每个后代节点记录 change_log 条目，确保客户端增量拉取能感知所有被删节点。
-
-## Server API
-
-RESTful JSON，前缀 `/api/`。
+### Server
 
 | 方法   | 路径                          | 说明                          |
 |--------|-------------------------------|-------------------------------|
@@ -198,18 +252,16 @@ RESTful JSON，前缀 `/api/`。
 | POST   | /api/nodes/:id/move           | 移动节点                      |
 | DELETE | /api/nodes/:id                | 软删除(递归)                  |
 | GET    | /api/search                   | 搜索(name/tag/rating)         |
-| POST   | /api/upload                   | multipart 上传                |
 | POST   | /api/import                   | 服务端目录导入                |
+| PUT    | /api/blobs/:id                | 上传 blob                     |
 | GET    | /api/blobs/:id                | 下载原始 blob                 |
-| GET    | /api/blobs/:id/thumbnail      | 缩略图 (300px, WebP)         |
-| GET    | /api/blobs/:id/resampled      | resampled (1280px, WebP)     |
-| GET    | /api/bootstrap/tree           | 全量快照(nodes+blobs+latest_seq) |
+| GET    | /api/blobs/:id/thumbnail      | 缩略图                        |
+| GET    | /api/blobs/:id/resampled      | resampled                     |
+| GET    | /api/bootstrap/tree           | 全量快照                      |
 | GET    | /api/sync/changes             | 增量变更(?since=&limit=)      |
 | POST   | /api/sync/push                | 推送本地变更                  |
 
-## Client API
-
-本地 HTTP，前缀 `/api/`，默认 `127.0.0.1:3001`。
+### Client
 
 | 方法   | 路径                          | 说明                          |
 |--------|-------------------------------|-------------------------------|
@@ -220,31 +272,75 @@ RESTful JSON，前缀 `/api/`。
 | PATCH  | /api/nodes/:id                | 更新元数据                    |
 | POST   | /api/nodes/:id/move           | 移动节点                      |
 | DELETE | /api/nodes/:id                | 软删除(递归)                  |
-| PATCH  | /api/nodes/:id/sync-policy    | 设置同步策略                  |
+| PATCH  | /api/nodes/:id/pin-level      | 设置 pin 级别（本地状态）     |
 | GET    | /api/search                   | 本地搜索                      |
-| GET    | /api/tags                     | 所有标签列表                  |
-| GET    | /api/blobs/:id                | 从本地缓存下载原始文件        |
-| GET    | /api/blobs/:id/thumbnail      | 本地缩略图 (WebP)            |
-| GET    | /api/blobs/:id/resampled      | 本地 resampled (WebP)        |
+| GET    | /api/tags                     | 所有标签                      |
+| GET    | /api/blobs/:id                | 本地原始文件                  |
+| GET    | /api/blobs/:id/thumbnail      | 缩略图（未缓存时代理服务端）  |
+| GET    | /api/blobs/:id/resampled      | resampled（未缓存时代理）     |
 | POST   | /api/import                   | 本地目录导入                  |
-| POST   | /api/sync/trigger             | 触发双向同步(push+pull)       |
+| POST   | /api/sync/trigger             | 触发双向同步                  |
 | GET    | /api/sync/status              | 同步状态                      |
+| WS     | /api/ws                       | WebSocket 事件流              |
 
-## 数据目录
+### WebSocket 事件
 
-### Server
-```
-data/
-├── blobsync.db    # SQLite（含 nodes, blobs, change_log 表）
-└── blobs/         # blob 文件 + thumbnail/resampled 变体
+```json
+{"type": "nodes_changed", "node_ids": ["..."]}
+{"type": "sync_completed", "summary": {...}}
+{"type": "blob_cached", "blob_id": "...", "tier": "thumbnail|resampled|full"}
+{"type": "pin_progress", "pending": 5, "active": true}
 ```
 
-### Client
-```
-client-data/
-├── client.db      # 投影数据库（含 content_tier/pin_level/sync_policy/pending_ops/sync_state）
-└── cache/
-    ├── blobs/     # 原始文件缓存
-    ├── resampled/ # resampled 缓存 (1280px, WebP)
-    └── thumbs/    # 缩略图缓存 (300px, WebP)
-```
+## 重构计划
+
+### Phase 1: 基础层（domain + server + client storage）
+- domain crate: 纯类型
+- server: DB schema + blob_store + DB 层 + 完整 HTTP API
+- client: DB schema + BlobCache（文件系统扫描）+ DB 层 + NodeTree
+- server API 测试
+
+### Phase 2: 同步引擎
+- bootstrap, incremental_pull, push_blobs, push_changes, full_sync
+- hash 校验 + 重试 + 指数退避
+- pin 下载引擎
+- 同步测试（bootstrap + incremental + multi-client + random）
+
+### Phase 3: 客户端 API + WebSocket + WebUI
+- 客户端 HTTP API + WebSocket 事件推送
+- WebUI 重写：WebSocket 驱动状态更新
+- 导入功能
+- 文件夹封面按当前排序方式动态计算
+
+### Phase 4: 全面测试 + iOS 准备
+- 移植所有现有测试场景（边界情况全部保留）
+- 新增边界测试：相同 blob 多 node、各种文件类型、网络失败恢复
+- 客户端核心抽离为 library crate
+- Tauri Mobile 集成评估
+
+## iOS 部署路径
+
+当前: server ←HTTP→ client(独立进程) ←HTTP→ WebUI(浏览器)
+
+目标: server ←HTTP→ client(in-process lib) ←local→ WebUI(WKWebView)
+
+使用 Tauri Mobile 打包：Rust client 作为 in-process library，WebUI 跑在 OS WebView 中。客户端核心逻辑保持为独立 library，HTTP 层只是可替换的薄壳。
+
+## 关键决策
+
+### 三级内容
+
+| 级别       | 格式       | 生成         | 适用类型     |
+|------------|------------|--------------|-------------|
+| thumbnail  | WebP 300px | 后台自动生成 | 图片、视频   |
+| resampled  | WebP 1280px| 后台自动生成 | 仅图片       |
+| original   | 原始       | 不变换       | 所有         |
+
+### 软删除
+Node `deleted` 标记，递归删除为每个后代写 change_log，确保增量同步覆盖。
+
+### 版本冲突
+Push 携带 base_version，服务端检查一致性。冲突策略: server-wins。
+
+### Pin 继承
+文件夹 pin_level 作为子节点的继承基准。`effective_pin_level` 向上遍历祖先链计算，深层设置覆盖浅层。
