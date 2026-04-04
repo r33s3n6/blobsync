@@ -486,6 +486,14 @@ async fn test_pin_level_none_inherits_no_pin() {
     )
     .await;
     let folder_id = folder["id"].as_str().unwrap();
+    call(
+        env.app.clone(),
+        patch_req(
+            &format!("/api/nodes/{}/pin-level", folder_id),
+            json!({ "pin_level": "None" }),
+        ),
+    )
+    .await;
     let (_, file) = call(
         env.app.clone(),
         post_req(

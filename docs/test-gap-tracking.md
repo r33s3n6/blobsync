@@ -138,6 +138,32 @@
   - 已连接 WebSocket 必须按顺序收到广播事件
   - ping/pong 控制帧必须在真实路由上正确工作
 
+### 10. 本地新增删除折叠与 delete conflict 收敛
+
+风险：纯本地导入后立刻删除，如果仍保留 create/delete 组合 op，会把“从未存在于远端”的对象误推到服务端冲突路径；同时 delete conflict 若继续复制到 conflict 树，会把远端本就保留在原地的子树重复一份，制造噪音。
+
+- 已补测试：crates/client/tests/sync_push_test.rs, crates/client/tests/sync_conflict_test.rs
+- 新增用例：
+  - test_delete_unsynced_import_discards_local_subtree_without_conflict
+  - test_delete_ancestor_after_local_child_update_leaves_no_orphan_pending
+  - test_delete_ancestor_conflict_prefers_remote_subtree_without_conflict_copy
+  - test_cross_client_delete_conflict_prefers_remote_subtree_without_conflict_copy
+- 锁定语义：
+  - 纯本地导入内容在首次同步前删除，必须直接清掉 pending 和孤儿 blob 元数据，不能再进入 conflict 路径
+  - 祖先 delete 必须吞掉本地更早的子树 pending op，避免同一客户端自己的旧修改把后续 delete 打成 conflict
+  - 本地 delete 遇到远端子树修改时，客户端直接接受远端权威结果，不再额外落 conflict 副本
+
+### 11. Bootstrap 快照收敛
+
+风险：`force_bootstrap` 往往由无关结构冲突触发；如果 bootstrap 只 upsert 不清理缺失节点，客户端会永久保留服务端已删除的旧 `Synced` 节点，最终让随机一致性测试和多客户端视图分叉。
+
+- 已补测试：crates/client/tests/sync_basic_test.rs, crates/client/tests/sync_random_test.rs
+- 新增用例：
+  - test_bootstrap_prunes_missing_synced_nodes
+- 锁定语义：
+  - bootstrap 必须把本地 `SyncStatus::Synced` 视图收敛到服务端全量快照
+  - unrelated conflict 导致的 `force_bootstrap` 不能把服务端已删除节点重新留在客户端
+
 ## 仍待补齐
 
 ### 1. 导入半失败回滚

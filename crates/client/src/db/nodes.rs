@@ -1,4 +1,6 @@
 use chrono::Utc;
+use std::collections::HashSet;
+
 use domain::{BlobId, CacheTier, Node, NodeId, NodeMetadataPatch, NodeType, SortOrder, SyncStatus};
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -104,6 +106,31 @@ pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<ClientNode>> {
     rows.into_iter().map(|r| r.into_client_node()).collect()
 }
 
+pub async fn prune_missing_synced_active(
+    pool: &SqlitePool,
+    server_ids: &HashSet<NodeId>,
+) -> anyhow::Result<u64> {
+    let active = list_all(pool).await?;
+    let stale_ids: Vec<NodeId> = active
+        .into_iter()
+        .filter(|node| node.sync_status == SyncStatus::Synced)
+        .filter(|node| !server_ids.contains(&node.node.id))
+        .map(|node| node.node.id)
+        .collect();
+
+    let mut affected = 0;
+    for id in stale_ids {
+        let result = sqlx::query("UPDATE nodes SET deleted = 1 WHERE id = ? AND sync_status = ?")
+            .bind(id.0.as_bytes().as_slice())
+            .bind(SyncStatus::Synced as i32)
+            .execute(pool)
+            .await?;
+        affected += result.rows_affected();
+    }
+
+    Ok(affected)
+}
+
 pub async fn get_by_id(pool: &SqlitePool, id: NodeId) -> anyhow::Result<Option<ClientNode>> {
     let row =
         sqlx::query_as::<_, ClientNodeRow>("SELECT * FROM nodes WHERE id = ? AND deleted = 0")
@@ -159,7 +186,9 @@ async fn insert_with_pin_level(
 }
 
 pub async fn insert(pool: &SqlitePool, node: &Node, sync_status: SyncStatus) -> anyhow::Result<()> {
-    let pin_level = if node.blob_id.is_some() && sync_status == SyncStatus::LocalOnly {
+    let pin_level = if sync_status == SyncStatus::LocalOnly
+        && (node.blob_id.is_some() || node.node_type == NodeType::Folder)
+    {
         CacheTier::Full
     } else {
         CacheTier::None
@@ -334,6 +363,52 @@ pub async fn list_subtree_including_deleted(
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+pub struct HardDeletedSubtree {
+    pub node_ids: Vec<NodeId>,
+    pub blob_ids: Vec<BlobId>,
+    pub affected: u64,
+}
+
+pub async fn hard_delete_subtree(
+    pool: &SqlitePool,
+    id: NodeId,
+) -> anyhow::Result<HardDeletedSubtree> {
+    let subtree = list_subtree_including_deleted(pool, id).await?;
+    if subtree.is_empty() {
+        return Ok(HardDeletedSubtree {
+            node_ids: Vec::new(),
+            blob_ids: Vec::new(),
+            affected: 0,
+        });
+    }
+
+    let node_ids = subtree.iter().map(|cn| cn.node.id).collect();
+    let blob_ids = subtree
+        .iter()
+        .filter_map(|cn| cn.node.blob_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let result = sqlx::query(
+        "WITH RECURSIVE tree AS (
+             SELECT id FROM nodes WHERE id = ?
+             UNION ALL
+             SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id
+         )
+         DELETE FROM nodes WHERE id IN (SELECT id FROM tree)",
+    )
+    .bind(id.0.as_bytes().as_slice())
+    .execute(pool)
+    .await?;
+
+    Ok(HardDeletedSubtree {
+        node_ids,
+        blob_ids,
+        affected: result.rows_affected(),
+    })
 }
 
 /// 批量 upsert（bootstrap/增量同步用）

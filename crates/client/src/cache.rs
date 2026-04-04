@@ -22,6 +22,8 @@ pub struct BlobCache {
     root: PathBuf,
     /// content_hash → 本地缓存状态
     states: Arc<RwLock<HashMap<String, CacheState>>>,
+    /// thumbnail 字节的进程内缓存，避免热路径重复读盘。
+    thumbnail_bytes: Arc<RwLock<HashMap<String, Arc<[u8]>>>>,
 }
 
 impl BlobCache {
@@ -29,6 +31,7 @@ impl BlobCache {
         Self {
             root: root.into(),
             states: Arc::new(RwLock::new(HashMap::new())),
+            thumbnail_bytes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -78,8 +81,11 @@ impl BlobCache {
         scan_dir_webp(&thumbs_dir, &mut states, |s| s.has_thumbnail = true).await;
 
         let count = states.len();
-        let mut guard = self.states.write().await;
-        *guard = states;
+        {
+            let mut guard = self.states.write().await;
+            *guard = states;
+        }
+        self.thumbnail_bytes.write().await.clear();
         tracing::info!("缓存扫描完成，{count} 个 blob");
     }
 
@@ -209,6 +215,7 @@ impl BlobCache {
         f.write_all(&thumb_data).await?;
         f.flush().await?;
 
+        self.cache_thumbnail_bytes(hash, &thumb_data).await;
         self.mark_has_thumbnail(hash).await;
         Ok(Some(rel))
     }
@@ -251,6 +258,7 @@ impl BlobCache {
             f.write_all(data).await?;
             f.flush().await?;
         }
+        self.cache_thumbnail_bytes(hash, data).await;
         self.mark_has_thumbnail(hash).await;
         Ok(rel)
     }
@@ -293,6 +301,7 @@ impl BlobCache {
         let mut f = tokio::fs::File::create(&path).await?;
         f.write_all(&data).await?;
         f.flush().await?;
+        self.cache_thumbnail_bytes(hash, &data).await;
         self.mark_has_thumbnail(hash).await;
         Ok(Some(rel))
     }
@@ -310,8 +319,26 @@ impl BlobCache {
     }
 
     pub async fn read_thumbnail_by_hash(&self, hash: &str) -> anyhow::Result<Vec<u8>> {
+        if let Some(data) = self.read_thumbnail_from_memory(hash).await {
+            return Ok(data);
+        }
+
         let rel = format!("{}.webp", Self::hash_to_rel(hash));
-        Ok(tokio::fs::read(self.thumbs_dir().join(rel)).await?)
+        let data = tokio::fs::read(self.thumbs_dir().join(rel)).await?;
+        self.cache_thumbnail_bytes(hash, &data).await;
+        Ok(data)
+    }
+
+    async fn read_thumbnail_from_memory(&self, hash: &str) -> Option<Vec<u8>> {
+        let thumbs = self.thumbnail_bytes.read().await;
+        thumbs.get(hash).map(|data| data.as_ref().to_vec())
+    }
+
+    async fn cache_thumbnail_bytes(&self, hash: &str, data: &[u8]) {
+        self.thumbnail_bytes
+            .write()
+            .await
+            .insert(hash.to_string(), Arc::from(data.to_vec()));
     }
 
     // ---- 内部更新缓存索引 ----

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { NodeId, SortOrder, SyncSummary } from '../types';
 import { api } from '../api';
+import { CreateFolderDialog } from './CreateFolderDialog';
 
 interface ToolbarProps {
     path: { id: NodeId | null; name: string }[];
@@ -16,6 +17,7 @@ interface ToolbarProps {
     folderId: NodeId | null;
     onRefresh?: () => void;
     onImportDone: (msg: string) => void;
+    onCreateFolder: (name: string) => Promise<void>;
     sortOrder: SortOrder;
     onSortChange: (sort: SortOrder) => void;
     // 由 App.tsx 管理，WS 驱动实时更新
@@ -33,6 +35,7 @@ export function Toolbar({
     folderId,
     onRefresh,
     onImportDone,
+    onCreateFolder,
     sortOrder,
     onSortChange,
     syncStatus,
@@ -42,6 +45,7 @@ export function Toolbar({
     const [query, setQuery] = useState('');
     const [minRating, setMinRating] = useState<number | null>(null);
     const [showImport, setShowImport] = useState(false);
+    const [showCreateFolder, setShowCreateFolder] = useState(false);
     const [importPath, setImportPath] = useState('');
     const [showTags, setShowTags] = useState(false);
     const [allTags, setAllTags] = useState<string[]>([]);
@@ -204,6 +208,14 @@ export function Toolbar({
                 {/* 操作按钮 + 状态 */}
                 <div className="flex items-center gap-2">
                     <button
+                        onClick={() => setShowCreateFolder(true)}
+                        disabled={searchMode}
+                        className="px-3 py-1.5 bg-gray-700 text-gray-200 rounded text-sm hover:bg-gray-600 disabled:cursor-not-allowed disabled:opacity-40"
+                        title={searchMode ? '请先退出搜索再创建文件夹' : '新建文件夹'}
+                    >
+                        新建文件夹
+                    </button>
+                    <button
                         onClick={() => setShowImport(!showImport)}
                         className="px-3 py-1.5 bg-gray-700 text-gray-200 rounded text-sm hover:bg-gray-600"
                     >
@@ -297,6 +309,13 @@ export function Toolbar({
                     </button>
                 </div>
             )}
+
+            <CreateFolderDialog
+                open={showCreateFolder}
+                parentName={path[path.length - 1]?.name ?? '根目录'}
+                onClose={() => setShowCreateFolder(false)}
+                onCreate={onCreateFolder}
+            />
         </header>
     );
 }

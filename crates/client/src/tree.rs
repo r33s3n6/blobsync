@@ -196,7 +196,11 @@ impl NodeTree {
         let data = self.inner.read().await;
         let sort = data.nodes.get(&parent_id)?.node.sort_order;
         let cache_states = cache.read_states().await;
-        let ids = data.children.get(&Some(parent_id)).cloned().unwrap_or_default();
+        let ids = data
+            .children
+            .get(&Some(parent_id))
+            .cloned()
+            .unwrap_or_default();
         let mut result: Vec<ClientNode> = ids
             .iter()
             .filter_map(|id| data.nodes.get(id))
@@ -399,7 +403,13 @@ impl NodeTree {
             if let Some(siblings) = data.children.get_mut(&cn.node.parent_id) {
                 siblings.retain(|&nid| nid != current_id);
             }
-            data.remove_blob_ref(current_id, cn.node.blob_id);
+            let removed_blob_id = cn.node.blob_id;
+            data.remove_blob_ref(current_id, removed_blob_id);
+            if let Some(blob_id) = removed_blob_id {
+                if !data.blob_nodes.contains_key(&blob_id) {
+                    data.blobs.remove(&blob_id);
+                }
+            }
             if let Some(child_ids) = data.children.remove(&Some(current_id)) {
                 stack.extend(child_ids);
             }

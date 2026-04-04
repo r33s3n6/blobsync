@@ -1,15 +1,23 @@
 import { useState, useEffect } from 'react';
 import type { CacheTier, ClientNode, NodeId, SortOrder } from '../types';
 import { api } from '../api';
+import { MoveNodeSection } from './MoveNodeSection';
 
 interface MetadataPanelProps {
     node: ClientNode;
     onUpdated: (node: ClientNode) => void;
+    onStructureChanged: () => void;
     onDelete: (id: NodeId) => Promise<void>;
     onClose: () => void;
 }
 
-export function MetadataPanel({ node, onUpdated, onDelete, onClose }: MetadataPanelProps) {
+export function MetadataPanel({
+    node,
+    onUpdated,
+    onStructureChanged,
+    onDelete,
+    onClose,
+}: MetadataPanelProps) {
     const [name, setName] = useState(node.name);
     const [remark, setRemark] = useState(node.remark ?? '');
     const [tagInput, setTagInput] = useState('');
@@ -226,6 +234,12 @@ export function MetadataPanel({ node, onUpdated, onDelete, onClose }: MetadataPa
                     ))}
                 </select>
             </div>
+
+            <MoveNodeSection
+                node={node}
+                onUpdated={onUpdated}
+                onStructureChanged={onStructureChanged}
+            />
 
             {/* 信息 */}
             <div className="text-xs text-gray-600 space-y-1">

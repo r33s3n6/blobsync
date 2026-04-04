@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ClientNode, NodeId, SortOrder } from '../types';
 import { api } from '../api';
 
@@ -9,6 +9,8 @@ interface FolderGridProps {
     selectedId: NodeId | null;
     sortOrder: SortOrder;
 }
+
+const loadedThumbnailSrc = new Set<string>();
 
 // 自然排序：将字符串中数字段作为数值比较，例如 1.jpg < 10.jpg < 10 (2).jpg < 11.jpg
 function naturalCompare(a: string, b: string): number {
@@ -229,7 +231,13 @@ function ThumbnailImage({
     fallback: React.ReactNode;
     offline: React.ReactNode;
 }) {
-    const [state, setState] = useState<'loading' | 'ok' | 'error' | 'offline'>('loading');
+    const [state, setState] = useState<'loading' | 'ok' | 'error' | 'offline'>(() =>
+        loadedThumbnailSrc.has(src) ? 'ok' : 'loading'
+    );
+
+    useEffect(() => {
+        setState(loadedThumbnailSrc.has(src) ? 'ok' : 'loading');
+    }, [src]);
 
     return (
         <div className="relative w-full h-full">
@@ -238,8 +246,11 @@ function ThumbnailImage({
                 src={src}
                 alt={alt}
                 className="w-full h-full object-cover"
-                onLoad={() => setState('ok')}
-                onError={() => setState('error')}
+                onLoad={() => {
+                    loadedThumbnailSrc.add(src);
+                    setState('ok');
+                }}
+                onError={() => setState(navigator.onLine ? 'error' : 'offline')}
             />
             {/* 骨架/错误层叠加在图片之上，加载完成后移除 */}
             {state === 'loading' && (

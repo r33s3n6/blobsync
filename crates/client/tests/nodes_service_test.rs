@@ -6,7 +6,7 @@ use client::pin_download::PinDownloadState;
 use client::services::nodes::{self, CreateNodeInput, MoveNodeInput};
 use client::{AppState, db};
 use common::setup;
-use domain::{Node, NodeId, NodeMetadataPatch, NodeType, SortOrder, SyncStatus};
+use domain::{CacheTier, Node, NodeId, NodeMetadataPatch, NodeType, SortOrder, SyncStatus};
 
 fn build_state(env: &common::TestEnv) -> AppState {
     AppState {
@@ -102,6 +102,7 @@ async fn test_create_node_under_conflict_parent_stays_conflict_local_and_skips_p
     .expect("在 ConflictLocal 父节点下创建节点应成功");
 
     assert_eq!(created.sync_status, SyncStatus::ConflictLocal);
+    assert_eq!(created.pin_level, CacheTier::Full);
     assert_eq!(db::ops::pending_count(&env.client_pool).await.unwrap(), 0);
 
     let stored = db::nodes::get_by_id(&env.client_pool, created.node.id)
@@ -109,6 +110,42 @@ async fn test_create_node_under_conflict_parent_stays_conflict_local_and_skips_p
         .unwrap()
         .unwrap();
     assert_eq!(stored.sync_status, SyncStatus::ConflictLocal);
+    assert_eq!(stored.pin_level, CacheTier::Full);
+}
+
+#[tokio::test]
+async fn test_create_local_folder_defaults_to_full_pin() {
+    let env = setup().await;
+    let state = build_state(&env);
+
+    let created = nodes::create_node(
+        &state,
+        CreateNodeInput {
+            parent_id: None,
+            name: "local-root".to_string(),
+            node_type: NodeType::Folder,
+        },
+    )
+    .await
+    .ok()
+    .expect("创建本地文件夹应成功");
+
+    assert_eq!(created.sync_status, SyncStatus::LocalOnly);
+    assert_eq!(created.pin_level, CacheTier::Full);
+    assert_eq!(db::ops::pending_count(&env.client_pool).await.unwrap(), 1);
+
+    let stored = db::nodes::get_by_id(&env.client_pool, created.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.pin_level, CacheTier::Full);
+
+    let enriched = state
+        .tree
+        .get_by_id(created.node.id, &env.client_cache)
+        .await
+        .expect("内存树里应能读取刚创建的文件夹");
+    assert_eq!(enriched.effective_pin, CacheTier::Full);
 }
 
 #[tokio::test]
@@ -158,9 +195,17 @@ async fn test_conflict_local_update_move_delete_do_not_enqueue_pending() {
         .expect("删除 ConflictLocal 节点应成功");
     assert_eq!(affected, 1);
     assert_eq!(db::ops::pending_count(&env.client_pool).await.unwrap(), 0);
-    assert!(db::nodes::get_by_id(&env.client_pool, conflict_node.id)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(state.tree.get_node_snapshot(conflict_node.id).await.is_none());
+    assert!(
+        db::nodes::get_by_id(&env.client_pool, conflict_node.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        state
+            .tree
+            .get_node_snapshot(conflict_node.id)
+            .await
+            .is_none()
+    );
 }

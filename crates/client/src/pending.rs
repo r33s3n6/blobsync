@@ -49,6 +49,12 @@ pub async fn enqueue_delete(
     node_id: NodeId,
     base_version: i64,
 ) -> anyhow::Result<()> {
+    let subtree = db::nodes::list_subtree_including_deleted(pool, node_id).await?;
+    let subtree_ids: Vec<NodeId> = subtree.into_iter().map(|entry| entry.node.id).collect();
+    if !subtree_ids.is_empty() {
+        db::ops::delete_pending_for_entities(pool, &subtree_ids).await?;
+    }
+
     db::ops::add(
         pool,
         &node_id.to_string(),

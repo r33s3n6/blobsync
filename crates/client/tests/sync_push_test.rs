@@ -1,5 +1,6 @@
 mod common;
 
+use client::pin_download::PinDownloadState;
 use common::{create_client_folder, create_server_folder, setup};
 use domain::{Node, NodeType, SortOrder};
 
@@ -278,6 +279,173 @@ async fn test_full_sync_clears_all_local_status() {
 }
 
 #[tokio::test]
+async fn test_delete_unsynced_import_discards_local_subtree_without_conflict() {
+    let env = setup().await;
+
+    client::sync::bootstrap(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+
+    let import_dir = tempfile::tempdir().unwrap();
+    std::fs::write(import_dir.path().join("temp.txt"), b"temp").unwrap();
+    let created = client::import::import_directory(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.broadcaster,
+        import_dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
+    let imported = created
+        .into_iter()
+        .find(|node| node.node_type == NodeType::File)
+        .expect("应导入一个文件节点");
+
+    let state = client::AppState {
+        db: env.client_pool.clone(),
+        cache: env.client_cache.clone(),
+        tree: env.client_tree.clone(),
+        server_url: Some(env.server_url.clone()),
+        pin_state: PinDownloadState::new(),
+        broadcaster: env.broadcaster.clone(),
+    };
+    let affected = client::services::nodes::delete_node(&state, imported.id)
+        .await
+        .ok()
+        .expect("删除未同步导入节点应成功");
+    assert_eq!(affected, 1);
+
+    assert!(
+        client::db::nodes::get_by_id(&env.client_pool, imported.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client::db::ops::pending_count(&env.client_pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        client::db::blobs::list_needs_upload(&env.client_pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let summary = client::sync::full_sync(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.pending_ops, 0);
+
+    assert!(
+        server::db::nodes::get_by_id(&env.server_pool, imported.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
+    assert!(roots.iter().all(|n| !n.node.name.starts_with("conflict")));
+}
+
+#[tokio::test]
+async fn test_delete_ancestor_after_local_child_update_leaves_no_orphan_pending() {
+    let env = setup().await;
+
+    let folder = create_server_folder(&env.server_pool, "Parent", None).await;
+    let child = create_server_folder(&env.server_pool, "Child", Some(folder.id)).await;
+
+    client::sync::bootstrap(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+
+    let patch = client::db::nodes::NodeUpdate {
+        name: Some("ChildLocalRename".to_string()),
+        remark: None,
+        tags: None,
+        rating: None,
+        sort_order: None,
+    };
+    client::db::nodes::update_metadata(&env.client_pool, child.id, &patch, true)
+        .await
+        .unwrap()
+        .unwrap();
+    client::pending::enqueue_update(&env.client_pool, child.id, &patch, child.version)
+        .await
+        .unwrap();
+
+    client::db::nodes::soft_delete(&env.client_pool, folder.id)
+        .await
+        .unwrap();
+    client::pending::enqueue_delete(&env.client_pool, folder.id, folder.version)
+        .await
+        .unwrap();
+
+    let summary = client::sync::full_sync(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.pending_ops, 0);
+    assert_eq!(
+        client::db::ops::pending_count(&env.client_pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        client::db::nodes::get_by_id(&env.client_pool, folder.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client::db::nodes::get_by_id(&env.client_pool, child.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server::db::nodes::get_by_id(&env.server_pool, folder.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        server::db::nodes::get_by_id(&env.server_pool, child.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn test_push_update_can_clear_nullable_fields() {
     let env = setup().await;
 
@@ -380,8 +548,8 @@ async fn test_push_rejected_update_materializes_local_conflict_and_clears_pendin
         &env.server_url,
         &env.broadcaster,
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     assert_eq!(summary.pending_ops, 0);
 
     let pending = client::db::ops::pending_count(&env.client_pool)
@@ -392,23 +560,29 @@ async fn test_push_rejected_update_materializes_local_conflict_and_clears_pendin
     let local = client::db::nodes::get_by_id(&env.client_pool, folder.id)
         .await
         .unwrap();
-    assert!(local.is_none(), "服务端已删除的原节点应被 authoritative pull 移除");
+    assert!(
+        local.is_none(),
+        "服务端已删除的原节点应被 authoritative pull 移除"
+    );
 
     let roots = env.client_tree.list_roots(&env.client_cache).await;
     let conflict_root = roots
         .iter()
         .find(|n| n.node.name.starts_with("conflict"))
         .expect("应创建本地 conflict 根目录");
-    let conflict_children = env.client_tree.list_children(
-        conflict_root.node.id,
-        conflict_root.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
+    let conflict_children = env
+        .client_tree
+        .list_children(
+            conflict_root.node.id,
+            conflict_root.node.sort_order,
+            &env.client_cache,
+        )
+        .await;
     assert!(
         conflict_children
             .iter()
-            .any(|n| n.node.name == "LocalRename" && n.sync_status == domain::SyncStatus::ConflictLocal),
+            .any(|n| n.node.name == "LocalRename"
+                && n.sync_status == domain::SyncStatus::ConflictLocal),
         "被远端删除拒绝的本地元数据修改应保留到 conflict 树中"
     );
 }
@@ -532,27 +706,31 @@ async fn test_move_into_removed_parent_restores_server_and_lands_in_conflict_tre
         .iter()
         .find(|n| n.node.name.starts_with("conflict"))
         .expect("应创建本地 conflict 根目录");
-    let conflict_top = env.client_tree.list_children(
-        conflict_root.node.id,
-        conflict_root.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
+    let conflict_top = env
+        .client_tree
+        .list_children(
+            conflict_root.node.id,
+            conflict_root.node.sort_order,
+            &env.client_cache,
+        )
+        .await;
     let conflict_dest = conflict_top
         .iter()
         .find(|n| n.node.name == "Dest")
         .expect("目标路径应出现在 conflict 树下");
-    let conflict_nodes = env.client_tree.list_children(
-        conflict_dest.node.id,
-        conflict_dest.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
+    let conflict_nodes = env
+        .client_tree
+        .list_children(
+            conflict_dest.node.id,
+            conflict_dest.node.sort_order,
+            &env.client_cache,
+        )
+        .await;
     assert!(conflict_nodes.iter().any(|n| n.node.name == "Child"));
 }
 
 #[tokio::test]
-async fn test_delete_ancestor_conflict_preserves_local_tree_shape_under_conflict_root() {
+async fn test_delete_ancestor_conflict_prefers_remote_subtree_without_conflict_copy() {
     let env = setup().await;
 
     let folder_a = create_server_folder(&env.server_pool, "A", None).await;
@@ -606,38 +784,18 @@ async fn test_delete_ancestor_conflict_preserves_local_tree_shape_under_conflict
         .unwrap();
     assert_eq!(shared_b.node.name, "B-remote");
 
-    let roots = env.client_tree.list_roots(&env.client_cache).await;
-    let conflict_root = roots
-        .iter()
-        .find(|n| n.node.name.starts_with("conflict"))
-        .expect("应创建本地 conflict 根目录");
-    let conflict_a = env.client_tree.list_children(
-        conflict_root.node.id,
-        conflict_root.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
-    let conflict_a = conflict_a
-        .iter()
-        .find(|n| n.node.name == "A")
-        .expect("应保留本地删除前的 A 子树");
-    let conflict_b = env.client_tree.list_children(
-        conflict_a.node.id,
-        conflict_a.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
-    let conflict_b = conflict_b
-        .iter()
-        .find(|n| n.node.name == "B")
-        .expect("conflict 树应保留本地视角下的旧路径 B");
-    let conflict_c = env.client_tree.list_children(
-        conflict_b.node.id,
-        conflict_b.node.sort_order,
-        &env.client_cache,
-    )
-    .await;
-    assert!(conflict_c.iter().any(|n| n.node.name == "C"));
+    let shared_a = client::db::nodes::get_by_id(&env.client_pool, folder_a.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_a.node.parent_id, None);
 
-    let _ = folder_c;
+    let shared_c = client::db::nodes::get_by_id(&env.client_pool, folder_c.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_c.node.parent_id, Some(folder_b.id));
+
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
+    assert!(roots.iter().all(|n| !n.node.name.starts_with("conflict")));
 }

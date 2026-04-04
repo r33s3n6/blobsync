@@ -84,6 +84,7 @@ client-webui/   # React SPA，WebSocket 实时更新
 - `CacheTier`: None / Resampled / Full
   - 用于 `pin_level`（期望保留级别）和运行时 `content_tier`（实际缓存级别）
   - pin_level=None 表示"继承父级"，根节点默认无 pin
+  - 本地新建的文件和文件夹默认 `pin_level=Full`，体现 local-first；服务端同步下来的节点仍默认 `None`
 - `SortOrder`: 排序方式枚举
 - `sort_nodes()`: 纯排序函数（文件夹始终在前）
 
@@ -110,6 +111,7 @@ client-webui/   # React SPA，WebSocket 实时更新
   - payload 使用共享协议类型：`Create(Node)` / `UpdateMetadata(NodeMetadataPatch)` / `Delete` / `Move`
   - `NodeMetadataPatch` 必须保留字段缺失、显式 `null`、显式赋值三种语义，避免 remark/rating 之类 nullable 字段在 push 时丢失“清空”语义
   - `Delete` / `Move` 额外记录 `base_seq`，用于检测“删祖先 vs 改后代”这类子树结构冲突
+  - 纯本地新增子树若在首次同步前被删除，必须直接在本地回收：清掉对应 pending create/move/update、移除孤儿 blob 元数据，不生成 tombstone，也不向服务端发送 delete
 - `sync_state`: key-value（sync_seq, bootstrap_done, force_bootstrap）
 
 **BlobCache（文件系统即真相）**:
@@ -134,11 +136,15 @@ client-webui/   # React SPA，WebSocket 实时更新
 
 **同步引擎**:
 - `bootstrap()`: 全量拉取 nodes + blobs，存 DB，重建内存
+  - bootstrap 快照是服务端权威视图；客户端必须清理快照中不存在的 `SyncStatus::Synced` 节点，避免 unrelated conflict 触发 `force_bootstrap` 后把旧节点残留在本地
+  - `LocalOnly` / `ConflictLocal` 仍保留本地语义，不因 bootstrap 被直接抹掉
 - `incremental_pull()`: 基于 change_log seq 分页拉取，携带 blob 元数据
 - `push_blobs()`: 上传 needs_upload 的本地 blob
 - `push_changes()`: 推送 pending_ops
   - 元数据冲突：服务端为准，同时在原位置旁边保留一个纯本地副本
-  - 结构冲突（move/delete 或无效目标）：服务端为准，同时把本地视角的子树落到纯本地 `conflict/...` 树下
+  - delete 冲突：服务端为准，直接接受远端权威子树；不再额外复制到 `conflict/...`，因为远端内容本来就会在原位置保留/恢复
+  - move 冲突或无效目标：服务端为准，同时把本地视角的子树落到纯本地 `conflict/...` 树下
+  - 祖先 delete 入队前，必须先吞掉该子树上更早的 pending op；否则“先改子节点、再删祖先”会在同一客户端内部制造自冲突
   - 能自动保留的冲突会直接清理 pending；不能自动解释的拒绝才继续保留 pending
 - `full_sync()`: push_blobs → push_changes → incremental_pull
   - 若结构冲突要求 authoritative 重建，则下一轮 pull 会强制退回 bootstrap 快照

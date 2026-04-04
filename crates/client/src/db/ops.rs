@@ -1,5 +1,5 @@
 use chrono::Utc;
-use domain::NodeChangeKind;
+use domain::{NodeChangeKind, NodeId};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -76,6 +76,21 @@ pub async fn cleanup_done(pool: &SqlitePool) -> anyhow::Result<u64> {
         .execute(pool)
         .await?;
     Ok(r.rows_affected())
+}
+
+pub async fn delete_pending_for_entities(
+    pool: &SqlitePool,
+    entity_ids: &[NodeId],
+) -> anyhow::Result<u64> {
+    let mut deleted = 0u64;
+    for entity_id in entity_ids {
+        let result = sqlx::query("DELETE FROM pending_ops WHERE entity_id = ? AND status = 0")
+            .bind(entity_id.to_string())
+            .execute(pool)
+            .await?;
+        deleted += result.rows_affected();
+    }
+    Ok(deleted)
 }
 
 pub async fn pending_count(pool: &SqlitePool) -> anyhow::Result<i64> {

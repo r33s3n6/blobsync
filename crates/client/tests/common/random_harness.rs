@@ -1,7 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ClientEnv, TestEnv, create_client, setup};
-use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, SyncStatus, VariantStatus};
+use client::pin_download::PinDownloadState;
+use client::services::nodes::{self, CreateNodeInput, MoveNodeInput};
+use domain::{
+    BlobFact, BlobId, Node, NodeId, NodeMetadataPatch, NodeType, ServerBlob, SortOrder,
+    SyncStatus, VariantStatus,
+};
 use rand::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -10,10 +15,12 @@ pub enum Op {
     ClientImportFile { client_idx: usize },
     ClientUpdateRating { client_idx: usize },
     ClientRename { client_idx: usize },
+    ClientMove { client_idx: usize },
     ClientDelete { client_idx: usize },
     ServerCreateFolder,
     ServerUploadFile,
     ServerUpdateRating,
+    ServerMove,
     ServerDelete,
 }
 
@@ -28,6 +35,18 @@ pub struct TestHarness {
     pub _env: TestEnv,
     pub rng: StdRng,
     pub round: usize,
+    pub history: Vec<String>,
+}
+
+fn build_client_state(client_env: &ClientEnv) -> client::AppState {
+    client::AppState {
+        db: client_env.pool.clone(),
+        cache: client_env.cache.clone(),
+        tree: client_env.tree.clone(),
+        server_url: None,
+        pin_state: PinDownloadState::new(),
+        broadcaster: client_env.broadcaster.clone(),
+    }
 }
 
 impl TestHarness {
@@ -53,11 +72,13 @@ impl TestHarness {
             _env: env,
             rng: StdRng::seed_from_u64(seed),
             round: 0,
+            history: Vec::new(),
         }
     }
 
     pub async fn client_create_folder(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
+        let state = build_client_state(c);
         let active = client::db::nodes::list_all(&c.pool).await.unwrap();
         let folders: Vec<_> = active
             .iter()
@@ -78,28 +99,21 @@ impl TestHarness {
             client_idx,
             self.rng.gen_range(0..u16::MAX)
         );
-        let now = chrono::Utc::now();
-        let node = Node {
-            id: NodeId::new(),
-            parent_id,
-            name,
-            node_type: NodeType::Folder,
-            blob_id: None,
-            sort_order: SortOrder::default(),
-            remark: None,
-            tags: vec![],
-            rating: None,
-            version: 1,
-            deleted: false,
-            created_at: now,
-            updated_at: now,
-        };
-        client::db::nodes::insert(&c.pool, &node, domain::SyncStatus::LocalOnly)
-            .await
-            .unwrap();
-        client::pending::enqueue_create(&c.pool, &node)
-            .await
-            .unwrap();
+        let created = nodes::create_node(
+            &state,
+            CreateNodeInput {
+                parent_id,
+                name: name.clone(),
+                node_type: NodeType::Folder,
+            },
+        )
+        .await
+        .ok()
+        .expect("随机创建文件夹应成功");
+        self.history.push(format!(
+            "round {}: client{} create_folder id={} name={:?} parent={:?}",
+            self.round, client_idx, created.node.id, created.node.name, created.node.parent_id
+        ));
     }
 
     pub async fn client_import_file(&mut self, client_idx: usize) {
@@ -140,10 +154,15 @@ impl TestHarness {
         )
         .await
         .unwrap();
+        self.history.push(format!(
+            "round {}: client{} import_file name={:?} parent={:?}",
+            self.round, client_idx, name, parent_id
+        ));
     }
 
     pub async fn client_update_rating(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
+        let state = build_client_state(c);
         let active: Vec<_> = client::db::nodes::list_all(&c.pool)
             .await
             .unwrap()
@@ -154,32 +173,33 @@ impl TestHarness {
             return;
         }
         let target = &active[self.rng.gen_range(0..active.len())];
+        let target_id = target.node.id;
+        let target_name = target.node.name.clone();
         let rating = if self.rng.gen_bool(0.3) {
             None
         } else {
             Some(self.rng.gen_range(1..=5))
         };
-        let upd = client::db::nodes::NodeUpdate {
+        let upd = NodeMetadataPatch {
             name: None,
             remark: None,
             tags: None,
             rating: Some(rating),
             sort_order: None,
         };
-        if let Some(updated) =
-            client::db::nodes::update_metadata(&c.pool, target.node.id, &upd, true)
-                .await
-                .unwrap()
-        {
-            let _ = updated;
-            client::pending::enqueue_update(&c.pool, target.node.id, &upd, target.node.version)
-                .await
-                .unwrap();
-        }
+        nodes::update_node(&state, target.node.id, upd)
+            .await
+            .ok()
+            .expect("随机更新评分应成功");
+        self.history.push(format!(
+            "round {}: client{} update_rating id={} name={:?} rating={:?}",
+            self.round, client_idx, target_id, target_name, rating
+        ));
     }
 
     pub async fn client_rename(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
+        let state = build_client_state(c);
         let active: Vec<_> = client::db::nodes::list_all(&c.pool)
             .await
             .unwrap()
@@ -190,28 +210,29 @@ impl TestHarness {
             return;
         }
         let target = &active[self.rng.gen_range(0..active.len())];
+        let target_id = target.node.id;
+        let old_name = target.node.name.clone();
         let new_name = format!("rn_{}_{}", self.round, self.rng.gen_range(0..u16::MAX));
-        let upd = client::db::nodes::NodeUpdate {
-            name: Some(new_name),
+        let upd = NodeMetadataPatch {
+            name: Some(new_name.clone()),
             remark: None,
             tags: None,
             rating: None,
             sort_order: None,
         };
-        if let Some(updated) =
-            client::db::nodes::update_metadata(&c.pool, target.node.id, &upd, true)
-                .await
-                .unwrap()
-        {
-            let _ = updated;
-            client::pending::enqueue_update(&c.pool, target.node.id, &upd, target.node.version)
-                .await
-                .unwrap();
-        }
+        nodes::update_node(&state, target.node.id, upd)
+            .await
+            .ok()
+            .expect("随机重命名应成功");
+        self.history.push(format!(
+            "round {}: client{} rename id={} from={:?} to={:?}",
+            self.round, client_idx, target_id, old_name, new_name
+        ));
     }
 
     pub async fn client_delete(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
+        let state = build_client_state(c);
         let active: Vec<_> = client::db::nodes::list_all(&c.pool)
             .await
             .unwrap()
@@ -222,12 +243,82 @@ impl TestHarness {
             return;
         }
         let target = &active[self.rng.gen_range(0..active.len())];
-        client::db::nodes::soft_delete(&c.pool, target.node.id)
+        let target_id = target.node.id;
+        let target_name = target.node.name.clone();
+        nodes::delete_node(&state, target.node.id)
             .await
-            .unwrap();
-        client::pending::enqueue_delete(&c.pool, target.node.id, target.node.version)
+            .ok()
+            .expect("随机删除应成功");
+        self.history.push(format!(
+            "round {}: client{} delete id={} name={:?}",
+            self.round, client_idx, target_id, target_name
+        ));
+    }
+
+    pub async fn client_move(&mut self, client_idx: usize) {
+        let c = &self.clients[client_idx].env;
+        let state = build_client_state(c);
+        let active: Vec<_> = client::db::nodes::list_all(&c.pool)
             .await
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.sync_status != SyncStatus::ConflictLocal)
+            .collect();
+        let parent_by_id: HashMap<NodeId, Option<NodeId>> = active
+            .iter()
+            .map(|entry| (entry.node.id, entry.node.parent_id))
+            .collect();
+        let folder_ids: Vec<NodeId> = active
+            .iter()
+            .filter(|entry| entry.node.node_type == NodeType::Folder)
+            .map(|entry| entry.node.id)
+            .collect();
+
+        let movable: Vec<_> = active
+            .iter()
+            .filter_map(|entry| {
+                let targets = valid_move_targets(
+                    &parent_by_id,
+                    entry.node.id,
+                    entry.node.parent_id,
+                    &folder_ids,
+                );
+                if targets.is_empty() {
+                    None
+                } else {
+                    Some((entry.node.id, entry.node.version, targets))
+                }
+            })
+            .collect();
+        if movable.is_empty() {
+            return;
+        }
+
+        let (source_id, source_version, targets) =
+            &movable[self.rng.gen_range(0..movable.len())];
+        let target = targets[self.rng.gen_range(0..targets.len())];
+        let source = active
+            .iter()
+            .find(|entry| entry.node.id == *source_id)
+            .expect("可移动节点应存在于活动列表");
+        let source_name = source.node.name.clone();
+        let old_parent = source.node.parent_id;
+
+        let _ = source_version;
+        nodes::move_node(
+            &state,
+            *source_id,
+            MoveNodeInput {
+                new_parent_id: target,
+            },
+        )
+        .await
+        .ok()
+        .expect("随机移动应成功");
+        self.history.push(format!(
+            "round {}: client{} move id={} name={:?} from={:?} to={:?}",
+            self.round, client_idx, source_id, source_name, old_parent, target
+        ));
     }
 
     /// 服务端直接写入带 blob 的文件节点，模拟服务端上传场景
@@ -293,6 +384,10 @@ impl TestHarness {
         server::db::nodes::insert(&self.server_pool, &node)
             .await
             .unwrap();
+        self.history.push(format!(
+            "round {}: server upload_file id={} name={:?} parent={:?}",
+            self.round, node.id, node.name, node.parent_id
+        ));
     }
 
     pub async fn server_create_folder(&mut self) {
@@ -330,6 +425,10 @@ impl TestHarness {
         server::db::nodes::insert(&self.server_pool, &node)
             .await
             .unwrap();
+        self.history.push(format!(
+            "round {}: server create_folder id={} name={:?} parent={:?}",
+            self.round, node.id, node.name, node.parent_id
+        ));
     }
 
     pub async fn server_update_rating(&mut self) {
@@ -340,6 +439,8 @@ impl TestHarness {
             return;
         }
         let target = &active[self.rng.gen_range(0..active.len())];
+        let target_id = target.id;
+        let target_name = target.name.clone();
         let rating = if self.rng.gen_bool(0.3) {
             None
         } else {
@@ -358,6 +459,10 @@ impl TestHarness {
         )
         .await
         .unwrap();
+        self.history.push(format!(
+            "round {}: server update_rating id={} name={:?} rating={:?}",
+            self.round, target_id, target_name, rating
+        ));
     }
 
     pub async fn server_delete(&mut self) {
@@ -368,9 +473,68 @@ impl TestHarness {
             return;
         }
         let target = &active[self.rng.gen_range(0..active.len())];
+        let target_id = target.id;
+        let target_name = target.name.clone();
         server::db::nodes::soft_delete(&self.server_pool, target.id)
             .await
             .unwrap();
+        self.history.push(format!(
+            "round {}: server delete id={} name={:?}",
+            self.round, target_id, target_name
+        ));
+    }
+
+    pub async fn server_move(&mut self) {
+        let active = server::db::nodes::list_all_active(&self.server_pool)
+            .await
+            .unwrap();
+        let parent_by_id: HashMap<NodeId, Option<NodeId>> = active
+            .iter()
+            .map(|entry| (entry.id, entry.parent_id))
+            .collect();
+        let folder_ids: Vec<NodeId> = active
+            .iter()
+            .filter(|entry| entry.node_type == NodeType::Folder)
+            .map(|entry| entry.id)
+            .collect();
+
+        let movable: Vec<_> = active
+            .iter()
+            .filter_map(|entry| {
+                let targets = valid_move_targets(
+                    &parent_by_id,
+                    entry.id,
+                    entry.parent_id,
+                    &folder_ids,
+                );
+                if targets.is_empty() {
+                    None
+                } else {
+                    Some((entry.id, targets))
+                }
+            })
+            .collect();
+        if movable.is_empty() {
+            return;
+        }
+
+        let (source_id, targets) = &movable[self.rng.gen_range(0..movable.len())];
+        let target = targets[self.rng.gen_range(0..targets.len())];
+        let source = active
+            .iter()
+            .find(|entry| entry.id == *source_id)
+            .expect("服务端可移动节点应存在于活动列表");
+        let source_name = source.name.clone();
+        let old_parent = source.parent_id;
+
+        let result = server::db::nodes::move_node(&self.server_pool, *source_id, target)
+            .await
+            .unwrap();
+        assert_eq!(result, server::db::nodes::MoveNodeResult::Moved);
+        self.history.push(format!(
+            "round {}: server move id={} name={:?} from={:?} to={:?}",
+            self.round, source_id, source_name, old_parent, target
+        ));
     }
 
     pub fn generate_ops(&mut self, count: usize) -> Vec<Op> {
@@ -383,11 +547,14 @@ impl TestHarness {
             (Op::ClientUpdateRating { client_idx: 1 }, 10),
             (Op::ClientRename { client_idx: 0 }, 5),
             (Op::ClientRename { client_idx: 1 }, 5),
+            (Op::ClientMove { client_idx: 0 }, 6),
+            (Op::ClientMove { client_idx: 1 }, 6),
             (Op::ClientDelete { client_idx: 0 }, 5),
             (Op::ClientDelete { client_idx: 1 }, 5),
             (Op::ServerCreateFolder, 15),
             (Op::ServerUploadFile, 10),
             (Op::ServerUpdateRating, 5),
+            (Op::ServerMove, 4),
             (Op::ServerDelete, 3),
         ];
 
@@ -413,10 +580,12 @@ impl TestHarness {
             Op::ClientImportFile { client_idx } => self.client_import_file(*client_idx).await,
             Op::ClientUpdateRating { client_idx } => self.client_update_rating(*client_idx).await,
             Op::ClientRename { client_idx } => self.client_rename(*client_idx).await,
+            Op::ClientMove { client_idx } => self.client_move(*client_idx).await,
             Op::ClientDelete { client_idx } => self.client_delete(*client_idx).await,
             Op::ServerCreateFolder => self.server_create_folder().await,
             Op::ServerUploadFile => self.server_upload_file().await,
             Op::ServerUpdateRating => self.server_update_rating().await,
+            Op::ServerMove => self.server_move().await,
             Op::ServerDelete => self.server_delete().await,
         }
     }
@@ -500,6 +669,45 @@ pub struct NodeSnapshot {
     pub name: String,
     pub rating: Option<i32>,
     pub blob_id: Option<BlobId>,
+}
+
+fn valid_move_targets(
+    parent_by_id: &HashMap<NodeId, Option<NodeId>>,
+    source_id: NodeId,
+    source_parent_id: Option<NodeId>,
+    folder_ids: &[NodeId],
+) -> Vec<Option<NodeId>> {
+    let mut targets = Vec::new();
+    if source_parent_id.is_some() {
+        targets.push(None);
+    }
+
+    for folder_id in folder_ids {
+        if *folder_id == source_id || Some(*folder_id) == source_parent_id {
+            continue;
+        }
+        if is_descendant_of(parent_by_id, *folder_id, source_id) {
+            continue;
+        }
+        targets.push(Some(*folder_id));
+    }
+
+    targets
+}
+
+fn is_descendant_of(
+    parent_by_id: &HashMap<NodeId, Option<NodeId>>,
+    candidate_id: NodeId,
+    source_id: NodeId,
+) -> bool {
+    let mut current = Some(candidate_id);
+    while let Some(node_id) = current {
+        if node_id == source_id {
+            return true;
+        }
+        current = parent_by_id.get(&node_id).copied().flatten();
+    }
+    false
 }
 
 /// 比较两个快照，返回差异描述（空 = 一致）

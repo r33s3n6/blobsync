@@ -57,10 +57,11 @@ async fn test_cross_client_metadata_conflict_creates_local_copy() {
         rating: None,
         sort_order: None,
     };
-    let updated = client::db::nodes::update_metadata(&env.client_pool, folder.id, &remote_patch, true)
-        .await
-        .unwrap()
-        .unwrap();
+    let updated =
+        client::db::nodes::update_metadata(&env.client_pool, folder.id, &remote_patch, true)
+            .await
+            .unwrap()
+            .unwrap();
     client::pending::enqueue_update(
         &env.client_pool,
         folder.id,
@@ -159,7 +160,10 @@ async fn test_cross_client_remote_delete_preserves_local_metadata_conflict() {
     let local = client::db::nodes::get_by_id(&peer.pool, folder.id)
         .await
         .unwrap();
-    assert!(local.is_none(), "服务端已删除的原节点应被 authoritative pull 移除");
+    assert!(
+        local.is_none(),
+        "服务端已删除的原节点应被 authoritative pull 移除"
+    );
 
     let roots = peer.tree.list_roots(&peer.cache).await;
     let conflict_root = roots
@@ -168,7 +172,11 @@ async fn test_cross_client_remote_delete_preserves_local_metadata_conflict() {
         .expect("应创建本地 conflict 根目录");
     let conflict_children = peer
         .tree
-        .list_children(conflict_root.node.id, conflict_root.node.sort_order, &peer.cache)
+        .list_children(
+            conflict_root.node.id,
+            conflict_root.node.sort_order,
+            &peer.cache,
+        )
         .await;
     assert!(
         conflict_children.iter().any(|n| {
@@ -236,7 +244,11 @@ async fn test_cross_client_removed_parent_conflict_preserves_local_move() {
         .expect("应创建本地 conflict 根目录");
     let conflict_top = peer
         .tree
-        .list_children(conflict_root.node.id, conflict_root.node.sort_order, &peer.cache)
+        .list_children(
+            conflict_root.node.id,
+            conflict_root.node.sort_order,
+            &peer.cache,
+        )
         .await;
     let conflict_dest = conflict_top
         .iter()
@@ -244,18 +256,22 @@ async fn test_cross_client_removed_parent_conflict_preserves_local_move() {
         .expect("目标路径应出现在 conflict 树下");
     let conflict_nodes = peer
         .tree
-        .list_children(conflict_dest.node.id, conflict_dest.node.sort_order, &peer.cache)
+        .list_children(
+            conflict_dest.node.id,
+            conflict_dest.node.sort_order,
+            &peer.cache,
+        )
         .await;
     assert!(conflict_nodes.iter().any(|n| n.node.name == "Child"));
 }
 
 #[tokio::test]
-async fn test_cross_client_delete_conflict_preserves_local_subtree_shape() {
+async fn test_cross_client_delete_conflict_prefers_remote_subtree_without_conflict_copy() {
     let env = setup().await;
     let peer = create_client().await;
     let folder_a = create_server_folder(&env.server_pool, "A", None).await;
     let folder_b = create_server_folder(&env.server_pool, "B", Some(folder_a.id)).await;
-    let _folder_c = create_server_folder(&env.server_pool, "C", Some(folder_b.id)).await;
+    let folder_c = create_server_folder(&env.server_pool, "C", Some(folder_b.id)).await;
 
     bootstrap_main(&env).await;
     bootstrap_peer(&peer, &env.server_url).await;
@@ -274,10 +290,11 @@ async fn test_cross_client_delete_conflict_preserves_local_subtree_shape() {
         rating: None,
         sort_order: None,
     };
-    let updated = client::db::nodes::update_metadata(&env.client_pool, folder_b.id, &remote_patch, true)
-        .await
-        .unwrap()
-        .unwrap();
+    let updated =
+        client::db::nodes::update_metadata(&env.client_pool, folder_b.id, &remote_patch, true)
+            .await
+            .unwrap()
+            .unwrap();
     client::pending::enqueue_update(
         &env.client_pool,
         folder_b.id,
@@ -313,30 +330,18 @@ async fn test_cross_client_delete_conflict_preserves_local_subtree_shape() {
         .unwrap();
     assert_eq!(shared_b.node.name, "B-remote");
 
+    let shared_a = client::db::nodes::get_by_id(&peer.pool, folder_a.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_a.node.parent_id, None);
+
+    let shared_c = client::db::nodes::get_by_id(&peer.pool, folder_c.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared_c.node.parent_id, Some(folder_b.id));
+
     let roots = peer.tree.list_roots(&peer.cache).await;
-    let conflict_root = roots
-        .iter()
-        .find(|n| n.node.name.starts_with("conflict"))
-        .expect("应创建本地 conflict 根目录");
-    let conflict_a = peer
-        .tree
-        .list_children(conflict_root.node.id, conflict_root.node.sort_order, &peer.cache)
-        .await;
-    let conflict_a = conflict_a
-        .iter()
-        .find(|n| n.node.name == "A")
-        .expect("应保留本地删除前的 A 子树");
-    let conflict_b = peer
-        .tree
-        .list_children(conflict_a.node.id, conflict_a.node.sort_order, &peer.cache)
-        .await;
-    let conflict_b = conflict_b
-        .iter()
-        .find(|n| n.node.name == "B")
-        .expect("conflict 树应保留本地视角下的旧路径 B");
-    let conflict_c = peer
-        .tree
-        .list_children(conflict_b.node.id, conflict_b.node.sort_order, &peer.cache)
-        .await;
-    assert!(conflict_c.iter().any(|n| n.node.name == "C"));
+    assert!(roots.iter().all(|n| !n.node.name.starts_with("conflict")));
 }

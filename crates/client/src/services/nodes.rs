@@ -97,6 +97,9 @@ pub async fn create_node(state: &AppState, req: CreateNodeInput) -> AppResult<Cl
     };
 
     db::nodes::insert(&state.db, &node, sync_status).await?;
+    if req.node_type == NodeType::Folder {
+        db::nodes::set_pin_level(&state.db, node.id, CacheTier::Full).await?;
+    }
     if sync_status != SyncStatus::ConflictLocal {
         pending::enqueue_create(&state.db, &node).await?;
     }
@@ -171,6 +174,27 @@ pub async fn move_node(state: &AppState, id: NodeId, req: MoveNodeInput) -> AppR
 
 pub async fn delete_node(state: &AppState, id: NodeId) -> AppResult<u64> {
     let existing = db::nodes::get_by_id(&state.db, id).await?;
+    if let Some(node) = existing.as_ref() {
+        if node.sync_status == SyncStatus::LocalOnly {
+            let subtree = db::nodes::list_subtree_including_deleted(&state.db, id).await?;
+            let pure_local_only = !subtree.is_empty()
+                && subtree
+                    .iter()
+                    .all(|entry| entry.sync_status == SyncStatus::LocalOnly);
+
+            if pure_local_only {
+                let deleted = db::nodes::hard_delete_subtree(&state.db, id).await?;
+                db::ops::delete_pending_for_entities(&state.db, &deleted.node_ids).await?;
+                for blob_id in deleted.blob_ids {
+                    db::blobs::delete_if_unreferenced(&state.db, blob_id).await?;
+                }
+                state.tree.remove(id).await;
+                notify_nodes_changed(state, &[id]);
+                return Ok(deleted.affected);
+            }
+        }
+    }
+
     let affected = db::nodes::soft_delete(&state.db, id).await?;
     if let Some(node) = existing {
         if node.sync_status != SyncStatus::ConflictLocal {

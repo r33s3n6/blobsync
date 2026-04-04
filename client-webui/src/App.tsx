@@ -18,7 +18,8 @@ export default function App() {
     ]);
     const [selected, setSelected] = useState<ClientNode | null>(null);
     const [viewerIndex, setViewerIndex] = useState<number | null>(null);
-    const [loading, setLoading] = useState(false);
+    const [initialLoading, setInitialLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
     const [searchMode, setSearchMode] = useState(false);
     const [sortOrder, setSortOrder] = useState<SortOrder>('NameAsc');
     const [toast, setToast] = useState<string | null>(null);
@@ -30,7 +31,11 @@ export default function App() {
     // 用 ref 让 WS 事件处理器始终访问最新的 loadNodes / searchMode，避免 stale closure
     const loadNodesRef = useRef<() => Promise<void>>(() => Promise.resolve());
     const searchModeRef = useRef(searchMode);
+    const nodesRef = useRef<ClientNode[]>([]);
+    const latestNodesRequestRef = useRef(0);
+    const hasLoadedNodesRef = useRef(false);
     useEffect(() => { searchModeRef.current = searchMode; }, [searchMode]);
+    useEffect(() => { nodesRef.current = nodes; }, [nodes]);
 
     const showToast = (msg: string) => {
         setToast(msg);
@@ -40,6 +45,42 @@ export default function App() {
     const refreshSyncStatus = useCallback(() => {
         api.syncStatus().then(setSyncStatus).catch(() => { });
     }, []);
+
+    const beginNodesRequest = useCallback(() => {
+        const requestId = latestNodesRequestRef.current + 1;
+        latestNodesRequestRef.current = requestId;
+
+        if (!hasLoadedNodesRef.current && nodesRef.current.length === 0) {
+            setInitialLoading(true);
+            setRefreshing(false);
+        } else {
+            setRefreshing(true);
+        }
+
+        return requestId;
+    }, []);
+
+    const invalidateNodesView = useCallback(() => {
+        latestNodesRequestRef.current += 1;
+        hasLoadedNodesRef.current = false;
+        nodesRef.current = [];
+        setNodes([]);
+        setInitialLoading(true);
+        setRefreshing(false);
+    }, []);
+
+    const isLatestNodesRequest = useCallback((requestId: number) => {
+        return requestId === latestNodesRequestRef.current;
+    }, []);
+
+    const finishNodesRequest = useCallback((requestId: number) => {
+        if (!isLatestNodesRequest(requestId)) {
+            return;
+        }
+
+        setInitialLoading(false);
+        setRefreshing(false);
+    }, [isLatestNodesRequest]);
 
     // 初始拉取同步状态
     useEffect(() => { refreshSyncStatus(); }, [refreshSyncStatus]);
@@ -93,20 +134,26 @@ export default function App() {
     });
 
     const loadNodes = useCallback(async () => {
-        setLoading(true);
+        const requestId = beginNodesRequest();
         try {
             const data = currentFolderId
                 ? await api.listChildren(currentFolderId)
                 : await api.listRoots();
+
+            if (!isLatestNodesRequest(requestId)) {
+                return;
+            }
+
             setNodes(data);
             // 同步 selected，防止 MetadataPanel 显示过时的 content_tier / has_thumbnail
             setSelected(prev => prev ? (data.find(n => n.id === prev.id) ?? prev) : null);
+            hasLoadedNodesRef.current = true;
         } catch (e) {
             console.error('加载失败', e);
         } finally {
-            setLoading(false);
+            finishNodesRequest(requestId);
         }
-    }, [currentFolderId]);
+    }, [beginNodesRequest, currentFolderId, finishNodesRequest, isLatestNodesRequest]);
 
     // 同步 ref，让 WS handler 始终能调用最新版本的 loadNodes
     useEffect(() => { loadNodesRef.current = loadNodes; }, [loadNodes]);
@@ -127,12 +174,14 @@ export default function App() {
     }, [loadNodes, searchMode]);
 
     const navigateTo = (id: NodeId, name: string) => {
+        invalidateNodesView();
         setPath((p) => [...p, { id, name }]);
         setSelected(null);
         setViewerIndex(null);
     };
 
     const navigateBack = (index: number) => {
+        invalidateNodesView();
         setPath((p) => p.slice(0, index + 1));
         setSelected(null);
         setViewerIndex(null);
@@ -144,21 +193,32 @@ export default function App() {
         has_rating?: boolean;
         tags?: string;
     }) => {
-        setLoading(true);
+        invalidateNodesView();
+        const requestId = beginNodesRequest();
         setSearchMode(true);
+        setSelected(null);
+        setViewerIndex(null);
         try {
             const data = await api.search(params);
+
+            if (!isLatestNodesRequest(requestId)) {
+                return;
+            }
+
             setNodes(data);
+            hasLoadedNodesRef.current = true;
         } catch (e) {
             console.error('搜索失败', e);
         } finally {
-            setLoading(false);
+            finishNodesRequest(requestId);
         }
     };
 
     const exitSearch = () => {
+        invalidateNodesView();
         setSearchMode(false);
         setSelected(null);
+        setViewerIndex(null);
     };
 
     const handleNodeClick = (node: ClientNode, index: number) => {
@@ -197,6 +257,20 @@ export default function App() {
         refreshSyncStatus();
         loadNodes();
     }, [refreshSyncStatus, loadNodes]);
+
+    const handleCreateFolder = async (name: string) => {
+        const created = await api.createNode(currentFolderId, name, 'Folder');
+        setNodes((prev) => [...prev, created]);
+        setSelected(created);
+        setViewerIndex(null);
+        showToast(`已创建文件夹：${created.name}`);
+        refreshSyncStatus();
+    };
+
+    const handleStructureChanged = () => {
+        refreshSyncStatus();
+        loadNodes();
+    };
 
     const handleSyncDone = (msg: string, status?: SyncSummary) => {
         showToast(msg);
@@ -241,6 +315,9 @@ export default function App() {
             ? mediaNodes.findIndex((n) => n.id === nodes[viewerIndex]?.id)
             : null;
 
+    const showLoadingPlaceholder = initialLoading || (refreshing && nodes.length === 0);
+    const showEmptyState = !showLoadingPlaceholder && nodes.length === 0;
+
     return (
         <div className="flex flex-col h-screen">
             <Toolbar
@@ -251,6 +328,7 @@ export default function App() {
                 onExitSearch={exitSearch}
                 folderId={currentFolderId}
                 onImportDone={handleImportDone}
+                onCreateFolder={handleCreateFolder}
                 sortOrder={sortOrder}
                 onSortChange={handleSortChange}
                 syncStatus={syncStatus}
@@ -259,13 +337,19 @@ export default function App() {
             />
 
             <div className="flex flex-1 overflow-hidden">
-                <main className="flex-1 overflow-y-auto p-4">
-                    {/* 首次加载（列表为空）才显示占位符，避免刷新时闪烁 */}
-                    {loading && nodes.length === 0 ? (
+                <main className="relative flex-1 overflow-y-auto p-4">
+                    {refreshing && nodes.length > 0 && (
+                        <div className="pointer-events-none absolute inset-x-4 top-3 z-10 flex justify-end">
+                            <div className="rounded-full border border-gray-700 bg-gray-900/85 px-3 py-1 text-xs text-gray-300 backdrop-blur-sm">
+                                刷新中...
+                            </div>
+                        </div>
+                    )}
+                    {showLoadingPlaceholder ? (
                         <div className="flex items-center justify-center h-full text-gray-500">
                             加载中...
                         </div>
-                    ) : !loading && nodes.length === 0 ? (
+                    ) : showEmptyState ? (
                         <div className="flex items-center justify-center h-full text-gray-500">
                             {searchMode ? '无搜索结果' : '空文件夹'}
                         </div>
@@ -284,6 +368,7 @@ export default function App() {
                     <MetadataPanel
                         node={selected}
                         onUpdated={handleNodeUpdated}
+                        onStructureChanged={handleStructureChanged}
                         onDelete={handleDelete}
                         onClose={() => setSelected(null)}
                     />

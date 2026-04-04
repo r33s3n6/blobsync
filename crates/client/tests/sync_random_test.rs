@@ -43,11 +43,12 @@ async fn run_random_session(seed: u64, rounds: usize, ops_per_round: usize) {
 
     assert!(
         all_diffs.is_empty(),
-        "seed={seed} 同步后三方不一致！\n服务端: {}\n客户端0: {}\n客户端1: {}\n差异:\n{}",
+        "seed={seed} 同步后三方不一致！\n服务端: {}\n客户端0: {}\n客户端1: {}\n差异:\n{}\n操作轨迹:\n{}",
         server_snap.len(),
         c0_snap.len(),
         c1_snap.len(),
-        all_diffs.join("\n")
+        all_diffs.join("\n"),
+        harness.history.join("\n")
     );
 
     // 验证每个客户端所有文件节点的 blob 元数据完整性

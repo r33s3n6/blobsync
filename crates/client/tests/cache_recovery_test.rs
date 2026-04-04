@@ -76,3 +76,34 @@ async fn test_store_blob_downloaded_rejects_hash_mismatch_without_writing_file()
     assert!(!cache.has_blob(&expected_hash).await);
     assert!(!blob_path(cache.root(), &expected_hash).exists());
 }
+
+#[tokio::test]
+async fn test_thumbnail_reads_hit_memory_cache_until_scan_rebuilds_runtime_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let cache = BlobCache::new(&root);
+    cache.ensure_dirs().await.unwrap();
+
+    let hash = BlobCache::hash(b"thumb-cache");
+    let path = thumbnail_path(&root, &hash);
+
+    write_file(&path, b"thumb-v1");
+    cache.scan().await;
+
+    assert_eq!(
+        cache.read_thumbnail_by_hash(&hash).await.unwrap(),
+        b"thumb-v1"
+    );
+
+    write_file(&path, b"thumb-v2");
+    assert_eq!(
+        cache.read_thumbnail_by_hash(&hash).await.unwrap(),
+        b"thumb-v1"
+    );
+
+    cache.scan().await;
+    assert_eq!(
+        cache.read_thumbnail_by_hash(&hash).await.unwrap(),
+        b"thumb-v2"
+    );
+}

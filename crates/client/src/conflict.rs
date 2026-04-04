@@ -65,7 +65,6 @@ async fn handle_delete_conflict(
         return Ok(ConflictResolution::default());
     }
 
-    copy_structural_conflict(pool, node_id).await?;
     db::nodes::mark_subtree_synced_including_deleted(pool, node_id).await?;
     Ok(ConflictResolution {
         clear_pending: true,

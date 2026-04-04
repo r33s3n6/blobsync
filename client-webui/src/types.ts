@@ -12,7 +12,7 @@ export type SortOrder =
     | 'SizeAsc'
     | 'SizeDesc';
 
-export type SyncStatus = 'Synced' | 'LocalOnly' | 'Modified' | 'PendingDelete';
+export type SyncStatus = 'Synced' | 'LocalOnly' | 'Modified' | 'PendingDelete' | 'ConflictLocal';
 
 /// 统一缓存层级，同时用于 content_tier 和 pin_level
 export type CacheTier = 'None' | 'Resampled' | 'Full';

@@ -114,6 +114,23 @@ pub async fn clear_needs_upload(pool: &SqlitePool, id: BlobId) -> anyhow::Result
     Ok(())
 }
 
+pub async fn delete_if_unreferenced(pool: &SqlitePool, id: BlobId) -> anyhow::Result<bool> {
+    let still_referenced: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM nodes WHERE blob_id = ? LIMIT 1")
+            .bind(id.0.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await?;
+    if still_referenced.is_some() {
+        return Ok(false);
+    }
+
+    let result = sqlx::query("DELETE FROM blobs WHERE id = ?")
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// 需要上传的 blob 列表：(blob_id, mime, content_hash)
 pub async fn list_needs_upload(pool: &SqlitePool) -> anyhow::Result<Vec<(BlobId, String, String)>> {
     let rows: Vec<(Vec<u8>, String, String)> =

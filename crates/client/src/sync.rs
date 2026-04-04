@@ -1,6 +1,7 @@
 use domain::{BlobFact, Node, PushRequest, PushResponse, PushResultStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use std::collections::HashSet;
 
 use crate::cache::BlobCache;
 use crate::conflict;
@@ -86,6 +87,7 @@ pub async fn bootstrap(
 
     let mut node_count = 0i64;
     let mut blob_count = 0i64;
+    let server_node_ids: HashSet<_> = resp.nodes.iter().map(|node| node.id).collect();
 
     for blob in &resp.blobs {
         db::blobs::upsert_from_server(pool, blob).await?;
@@ -96,6 +98,8 @@ pub async fn bootstrap(
         db::nodes::upsert_from_server(pool, node).await?;
         node_count += 1;
     }
+
+    db::nodes::prune_missing_synced_active(pool, &server_node_ids).await?;
 
     set_sync_state(pool, "sync_seq", &resp.latest_seq.to_string()).await?;
     set_sync_state(pool, "bootstrap_done", "true").await?;
