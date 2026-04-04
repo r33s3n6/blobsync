@@ -1,7 +1,7 @@
 mod common;
 
 use common::{create_client, create_server_folder, setup};
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
+use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, VariantStatus};
 
 /// 两客户端同步：A 导入 → A push → B bootstrap → B 可见
 #[tokio::test]
@@ -45,14 +45,13 @@ async fn test_two_client_sync() {
 
     // 客户端 B bootstrap
     let b = create_client().await;
-    let summary_b = client::sync::bootstrap(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    let summary_b =
+        client::sync::bootstrap(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+            .await
+            .unwrap();
     assert!(summary_b.synced_nodes >= 1, "B 应同步到 A 创建的节点");
 
-    let b_roots = b.tree.list_roots(&b.cache);
+    let b_roots = b.tree.list_roots(&b.cache).await;
     assert!(
         b_roots.iter().any(|n| n.node.name == "shared.txt"),
         "B 应能查看到 shared.txt"
@@ -130,17 +129,15 @@ async fn test_cross_client_delete() {
 
     // B bootstrap
     let b = create_client().await;
-    client::sync::bootstrap(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::bootstrap(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // A 删除
     client::db::nodes::soft_delete(&env.client_pool, folder.id)
         .await
         .unwrap();
-    client::db::ops::add(&env.client_pool, &folder.id.to_string(), 2, "{}", None)
+    client::pending::enqueue_delete(&env.client_pool, folder.id, folder.version)
         .await
         .unwrap();
     client::sync::full_sync(
@@ -154,11 +151,9 @@ async fn test_cross_client_delete() {
     .unwrap();
 
     // B 增量拉取
-    client::sync::incremental_pull(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::incremental_pull(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     let b_all = client::db::nodes::list_all(&b.pool).await.unwrap();
     assert!(
@@ -187,11 +182,9 @@ async fn test_cross_client_metadata_update() {
 
     // B bootstrap
     let b = create_client().await;
-    client::sync::bootstrap(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::bootstrap(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // A 修改名称
     let upd = client::db::nodes::NodeUpdate {
@@ -205,15 +198,9 @@ async fn test_cross_client_metadata_update() {
         .await
         .unwrap()
         .unwrap();
-    client::db::ops::add(
-        &env.client_pool,
-        &folder.id.to_string(),
-        1,
-        &serde_json::to_string(&updated.node).unwrap(),
-        Some(1),
-    )
-    .await
-    .unwrap();
+    client::pending::enqueue_update(&env.client_pool, folder.id, &upd, updated.node.version - 1)
+        .await
+        .unwrap();
     client::sync::full_sync(
         &env.client_pool,
         &env.client_cache,
@@ -225,11 +212,9 @@ async fn test_cross_client_metadata_update() {
     .unwrap();
 
     // B 增量拉取
-    client::sync::incremental_pull(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::incremental_pull(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     let b_node = client::db::nodes::get_by_id(&b.pool, folder.id)
         .await
@@ -245,11 +230,9 @@ async fn test_incremental_pull_includes_blob_metadata() {
 
     // B 先做 bootstrap（此时服务端空）
     let b = create_client().await;
-    client::sync::bootstrap(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::bootstrap(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // A 导入一个图片文件并同步到服务端
     let import_dir = tempfile::tempdir().unwrap();
@@ -277,11 +260,9 @@ async fn test_incremental_pull_includes_blob_metadata() {
     .unwrap();
 
     // B 做增量 pull
-    client::sync::incremental_pull(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::incremental_pull(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // B 应能看到节点
     let b_all = client::db::nodes::list_all(&b.pool).await.unwrap();
@@ -312,7 +293,7 @@ async fn create_server_blob_node(
     name: &str,
     content: &[u8],
     parent_id: Option<NodeId>,
-) -> (Node, Blob) {
+) -> (Node, ServerBlob) {
     let blob_store = server::blob_store::BlobStore::new(env._server_dir.path().join("blobs"));
     let (hash, _) = blob_store.store(content).await.unwrap();
 
@@ -324,15 +305,17 @@ async fn create_server_blob_node(
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let blob = Blob {
-        id: BlobId::new(),
-        content_hash: hash,
-        size_bytes: content.len() as i64,
-        mime: mime.clone(),
-        ext,
+    let blob = ServerBlob {
+        fact: BlobFact {
+            id: BlobId::new(),
+            content_hash: hash,
+            size_bytes: content.len() as i64,
+            mime: mime.clone(),
+            ext,
+            created_at: chrono::Utc::now(),
+        },
         thumbnail_status: VariantStatus::initial_thumbnail(&mime),
         resampled_status: VariantStatus::initial_resampled(&mime),
-        created_at: chrono::Utc::now(),
     };
     server::db::blobs::insert(&env.server_pool, &blob)
         .await
@@ -372,7 +355,11 @@ async fn test_server_upload_bootstrap_then_incremental_blob_accessible() {
 
     let c0 = create_client().await;
     client::sync::bootstrap(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
@@ -389,7 +376,11 @@ async fn test_server_upload_bootstrap_then_incremental_blob_accessible() {
     let (_n3, b3) = create_server_blob_node(&env, "doc3.txt", b"content of doc3", None).await;
 
     client::sync::incremental_pull(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
@@ -420,11 +411,9 @@ async fn test_two_clients_cross_upload_blobs_accessible() {
     )
     .await
     .unwrap();
-    client::sync::bootstrap(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::bootstrap(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // A 上传 file_a.txt
     let import_dir_a = tempfile::tempdir().unwrap();
@@ -453,17 +442,18 @@ async fn test_two_clients_cross_upload_blobs_accessible() {
     let import_dir_b = tempfile::tempdir().unwrap();
     std::fs::write(import_dir_b.path().join("file_b.txt"), b"b's content").unwrap();
     client::import::import_directory(
-        &b.pool, &b.cache, &b.tree, &b.broadcaster,
+        &b.pool,
+        &b.cache,
+        &b.tree,
+        &b.broadcaster,
         import_dir_b.path(),
         None,
     )
     .await
     .unwrap();
-    client::sync::full_sync(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::full_sync(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     // A 增量 pull → 应获得 file_b 的 blob 元数据
     client::sync::incremental_pull(
@@ -476,9 +466,7 @@ async fn test_two_clients_cross_upload_blobs_accessible() {
     .await
     .unwrap();
 
-    let a_nodes = client::db::nodes::list_all(&env.client_pool)
-        .await
-        .unwrap();
+    let a_nodes = client::db::nodes::list_all(&env.client_pool).await.unwrap();
     let a_file_b = a_nodes.iter().find(|n| n.node.name == "file_b.txt");
     assert!(a_file_b.is_some(), "A 增量 pull 后应看到 file_b.txt");
     let blob_id = a_file_b
@@ -495,11 +483,9 @@ async fn test_two_clients_cross_upload_blobs_accessible() {
     );
 
     // B 增量 pull → 应获得 file_a 的 blob 元数据
-    client::sync::incremental_pull(
-        &b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster,
-    )
-    .await
-    .unwrap();
+    client::sync::incremental_pull(&b.pool, &b.cache, &b.tree, &env.server_url, &b.broadcaster)
+        .await
+        .unwrap();
 
     let b_nodes = client::db::nodes::list_all(&b.pool).await.unwrap();
     let b_file_a = b_nodes.iter().find(|n| n.node.name == "file_a.txt");
@@ -525,7 +511,11 @@ async fn test_multiple_incremental_pulls_accumulate_blobs() {
 
     let c0 = create_client().await;
     client::sync::bootstrap(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
@@ -535,7 +525,11 @@ async fn test_multiple_incremental_pulls_accumulate_blobs() {
 
     // C0 第一次增量 pull
     client::sync::incremental_pull(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
@@ -553,7 +547,11 @@ async fn test_multiple_incremental_pulls_accumulate_blobs() {
 
     // C0 第二次增量 pull
     client::sync::incremental_pull(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();

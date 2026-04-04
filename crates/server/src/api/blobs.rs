@@ -4,7 +4,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
+use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, VariantStatus};
 
 use crate::db;
 use crate::error::{AppError, AppResult};
@@ -41,7 +41,7 @@ async fn serve_variant(state: &AppState, id: BlobId, kind: VariantKind) -> AppRe
         // resampled 对非图片：降级返回原图
         if kind == VariantKind::Resampled {
             let data = state.blob_store.read(&blob.storage_key()).await?;
-            return Ok(([(header::CONTENT_TYPE, blob.mime)], Body::from(data)).into_response());
+            return Ok(([(header::CONTENT_TYPE, blob.mime.clone())], Body::from(data)).into_response());
         }
         return Err(AppError::NotFound);
     }
@@ -138,15 +138,17 @@ pub async fn upload(
         let blob_id = match db::blobs::find_by_hash(&state.db, &content_hash).await? {
             Some(existing) => existing.id,
             None => {
-                let blob = Blob {
-                    id: BlobId::new(),
-                    content_hash: content_hash.clone(),
-                    size_bytes: size,
-                    mime: mime.clone(),
-                    ext,
+                let blob = ServerBlob {
+                    fact: BlobFact {
+                        id: BlobId::new(),
+                        content_hash: content_hash.clone(),
+                        size_bytes: size,
+                        mime: mime.clone(),
+                        ext,
+                        created_at: Utc::now(),
+                    },
                     thumbnail_status: VariantStatus::initial_thumbnail(&mime),
                     resampled_status: VariantStatus::initial_resampled(&mime),
-                    created_at: Utc::now(),
                 };
                 db::blobs::insert(&state.db, &blob).await?;
                 spawn_background_variants(state.clone(), blob.id, content_hash, mime.clone());
@@ -198,15 +200,17 @@ pub async fn put_blob_with_id(
     let (content_hash, _storage_key) = state.blob_store.store(&body).await?;
     let ext = ext_from_mime(&mime).to_string();
 
-    let blob = Blob {
-        id,
-        content_hash: content_hash.clone(),
-        size_bytes: body.len() as i64,
-        mime: mime.clone(),
-        ext,
+    let blob = ServerBlob {
+        fact: BlobFact {
+            id,
+            content_hash: content_hash.clone(),
+            size_bytes: body.len() as i64,
+            mime: mime.clone(),
+            ext,
+            created_at: Utc::now(),
+        },
         thumbnail_status: VariantStatus::initial_thumbnail(&mime),
         resampled_status: VariantStatus::initial_resampled(&mime),
-        created_at: Utc::now(),
     };
     db::blobs::insert(&state.db, &blob).await?;
     spawn_background_variants(state.clone(), id, content_hash, mime);
@@ -227,7 +231,7 @@ pub async fn download(
 
     Ok((
         [
-            (header::CONTENT_TYPE, blob.mime),
+            (header::CONTENT_TYPE, blob.mime.clone()),
             (header::CONTENT_LENGTH, data.len().to_string()),
         ],
         Body::from(data),

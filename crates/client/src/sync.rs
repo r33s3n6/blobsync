@@ -1,10 +1,11 @@
-use domain::Blob;
-use domain::Node;
+use domain::{BlobFact, Node, PushRequest, PushResponse, PushResultStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::cache::BlobCache;
+use crate::conflict;
 use crate::db;
+use crate::pending;
 use crate::tree::NodeTree;
 use crate::ws::{Broadcaster, WsEvent};
 
@@ -13,7 +14,7 @@ use crate::ws::{Broadcaster, WsEvent};
 #[derive(Debug, Deserialize)]
 pub struct BootstrapResponse {
     pub nodes: Vec<Node>,
-    pub blobs: Vec<Blob>,
+    pub blobs: Vec<BlobFact>,
     pub latest_seq: i64,
 }
 
@@ -33,34 +34,7 @@ pub struct ChangesResponse {
     pub global_latest_seq: i64,
     pub has_more: bool,
     #[serde(default)]
-    pub blobs: Vec<Blob>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PushOp {
-    pub op_id: String,
-    pub entity_id: String,
-    pub op_type: i32,
-    pub payload: serde_json::Value,
-    pub base_version: Option<i64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PushRequest {
-    pub ops: Vec<PushOp>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PushResultItem {
-    pub op_id: String,
-    pub ok: bool,
-    pub conflict_version: Option<i64>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PushResponse {
-    pub results: Vec<PushResultItem>,
+    pub blobs: Vec<BlobFact>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,8 +99,10 @@ pub async fn bootstrap(
 
     set_sync_state(pool, "sync_seq", &resp.latest_seq.to_string()).await?;
     set_sync_state(pool, "bootstrap_done", "true").await?;
+    set_sync_state(pool, "force_bootstrap", "false").await?;
 
     reload_tree(pool, tree).await;
+    pending::prune_resolved(pool).await?;
     broadcaster.send(WsEvent::SyncCompleted);
 
     let pending = db::ops::pending_count(pool).await?;
@@ -166,6 +142,11 @@ pub async fn incremental_pull(
         return bootstrap(pool, cache, tree, server_url, broadcaster).await;
     }
 
+    let force_bootstrap = get_sync_state(pool, "force_bootstrap").await?;
+    if force_bootstrap.as_deref() == Some("true") {
+        return bootstrap(pool, cache, tree, server_url, broadcaster).await;
+    }
+
     tracing::info!(since = current_seq, "开始增量同步");
     let mut total_nodes = 0i64;
     let mut since = current_seq;
@@ -201,6 +182,7 @@ pub async fn incremental_pull(
     }
 
     reload_tree(pool, tree).await;
+    pending::prune_resolved(pool).await?;
     broadcaster.send(WsEvent::SyncCompleted);
 
     let pending = db::ops::pending_count(pool).await?;
@@ -276,17 +258,10 @@ pub async fn push_changes(pool: &SqlitePool, server_url: &str) -> anyhow::Result
         return Ok(0);
     }
 
-    let ops: Vec<PushOp> = pending
+    let ops = pending
         .iter()
-        .map(|op| PushOp {
-            op_id: op.op_id.clone(),
-            entity_id: op.entity_id.clone(),
-            op_type: op.op_type,
-            payload: serde_json::from_str(&op.payload)
-                .unwrap_or(serde_json::Value::Object(Default::default())),
-            base_version: op.base_version,
-        })
-        .collect();
+        .map(pending::to_push_operation)
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     let url = format!("{base_url}/api/sync/push");
     let resp: PushResponse = client
@@ -302,25 +277,61 @@ pub async fn push_changes(pool: &SqlitePool, server_url: &str) -> anyhow::Result
         .iter()
         .map(|op| (op.op_id.as_str(), op.entity_id.as_str()))
         .collect();
+    let op_map: std::collections::HashMap<&str, &db::ops::PendingOp> = pending
+        .iter()
+        .map(|op| (op.op_id.as_str(), op))
+        .collect();
+    let mut force_bootstrap = false;
 
     for result in &resp.results {
-        if result.ok {
-            db::ops::mark_done(pool, &result.op_id).await?;
-            if let Some(&entity_id) = op_entity_map.get(result.op_id.as_str()) {
-                if let Ok(node_id) = entity_id.parse::<domain::NodeId>() {
-                    db::nodes::set_sync_status(pool, node_id).await?;
+        match result.status {
+            PushResultStatus::Applied => {
+                db::ops::mark_done(pool, &result.op_id).await?;
+                if let Some(&entity_id) = op_entity_map.get(result.op_id.as_str()) {
+                    if let Ok(node_id) = entity_id.parse::<domain::NodeId>() {
+                        db::nodes::set_sync_status(pool, node_id).await?;
+                    }
                 }
+                success_count += 1;
             }
-            success_count += 1;
-        } else {
-            tracing::warn!("push op {} failed: {:?}", result.op_id, result.error);
-            db::ops::mark_done(pool, &result.op_id).await?;
-            if let Some(&entity_id) = op_entity_map.get(result.op_id.as_str()) {
-                if let Ok(node_id) = entity_id.parse::<domain::NodeId>() {
-                    db::nodes::set_sync_status(pool, node_id).await?;
+            PushResultStatus::Conflict => {
+                tracing::warn!(
+                    "push op {} 发生冲突，采用服务端结果: {:?}",
+                    result.op_id,
+                    result.conflict_version
+                );
+                if let Some(op) = op_map.get(result.op_id.as_str()) {
+                    let resolution = conflict::preserve_local_change(pool, op, result).await?;
+                    force_bootstrap |= resolution.force_bootstrap;
+                }
+                db::ops::mark_done(pool, &result.op_id).await?;
+                success_count += 1;
+            }
+            PushResultStatus::Rejected => {
+                let mut cleared = false;
+                if let Some(op) = op_map.get(result.op_id.as_str()) {
+                    let resolution = conflict::preserve_local_change(pool, op, result).await?;
+                    force_bootstrap |= resolution.force_bootstrap;
+                    if resolution.clear_pending {
+                        db::ops::mark_done(pool, &result.op_id).await?;
+                        cleared = true;
+                    }
+                }
+
+                if !cleared {
+                    tracing::warn!(
+                        "push op {} 被服务端拒绝: code={:?} error={:?}",
+                        result.op_id,
+                        result.error_code,
+                        result.error
+                    );
                 }
             }
         }
+    }
+
+    if force_bootstrap {
+        set_sync_state(pool, "force_bootstrap", "true").await?;
     }
 
     db::ops::cleanup_done(pool).await?;
@@ -354,12 +365,12 @@ pub async fn full_sync(
 pub async fn download_resampled(
     cache: &BlobCache,
     server_url: &str,
-    blob: &Blob,
+    blob: &BlobFact,
 ) -> anyhow::Result<()> {
     if !blob.mime.starts_with("image/") {
         return Ok(());
     }
-    if cache.has_resampled(&blob.content_hash) {
+    if cache.has_resampled(&blob.content_hash).await {
         return Ok(());
     }
     let client = http_client();
@@ -393,9 +404,9 @@ pub async fn download_resampled(
 pub async fn download_original(
     cache: &BlobCache,
     server_url: &str,
-    blob: &Blob,
+    blob: &BlobFact,
 ) -> anyhow::Result<()> {
-    if cache.has_blob(&blob.content_hash) {
+    if cache.has_blob(&blob.content_hash).await {
         return Ok(());
     }
     let client = http_client();
@@ -519,5 +530,5 @@ async fn get_sync_state(pool: &SqlitePool, key: &str) -> anyhow::Result<Option<S
 async fn reload_tree(pool: &SqlitePool, tree: &NodeTree) {
     let nodes = db::nodes::list_all(pool).await.unwrap_or_default();
     let blob_infos = db::blobs::list_all_for_tree(pool).await.unwrap_or_default();
-    tree.load(nodes, blob_infos);
+    tree.load(nodes, blob_infos).await;
 }

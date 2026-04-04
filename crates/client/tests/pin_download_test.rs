@@ -1,7 +1,7 @@
 mod common;
 
 use common::{TestEnv, create_server_folder, setup};
-use domain::{Blob, BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, VariantStatus};
+use domain::{BlobFact, BlobId, CacheTier, Node, NodeId, NodeType, ServerBlob, SortOrder, VariantStatus};
 
 /// 在服务端创建带 blob 的文件节点（含 resampled 和原始文件）
 async fn create_server_file_with_blob(
@@ -9,7 +9,7 @@ async fn create_server_file_with_blob(
     name: &str,
     parent_id: Option<NodeId>,
     content: &[u8],
-) -> (Node, Blob) {
+) -> (Node, ServerBlob) {
     let blob_store = server::blob_store::BlobStore::new(env._server_dir.path().join("blobs"));
     let (hash, _storage_key) = blob_store.store(content).await.unwrap();
 
@@ -52,15 +52,17 @@ async fn create_server_file_with_blob(
         VariantStatus::initial_resampled(&mime)
     };
 
-    let blob = Blob {
-        id: BlobId::new(),
-        content_hash: hash,
-        size_bytes: content.len() as i64,
-        mime,
-        ext,
+    let blob = ServerBlob {
+        fact: BlobFact {
+            id: BlobId::new(),
+            content_hash: hash,
+            size_bytes: content.len() as i64,
+            mime,
+            ext,
+            created_at: chrono::Utc::now(),
+        },
         thumbnail_status: thumb_status,
         resampled_status,
-        created_at: chrono::Utc::now(),
     };
     server::db::blobs::insert(&env.server_pool, &blob)
         .await
@@ -139,7 +141,7 @@ async fn reload_tree(env: &TestEnv) {
     let blobs = client::db::blobs::list_all_for_tree(&env.client_pool)
         .await
         .unwrap_or_default();
-    env.client_tree.load(nodes, blobs);
+    env.client_tree.load(nodes, blobs).await;
 }
 
 // ---- effective_pin 继承测试 ----
@@ -159,7 +161,7 @@ async fn test_effective_pin_inherits_from_parent() {
         .unwrap();
     reload_tree(&env).await;
 
-    let ep = env.client_tree.effective_pin_level(file_node.id);
+    let ep = env.client_tree.effective_pin_level(file_node.id).await;
     assert_eq!(ep, CacheTier::Resampled, "文件应继承父文件夹的 pin_level");
 }
 
@@ -181,7 +183,7 @@ async fn test_effective_pin_self_overrides_parent() {
         .unwrap();
     reload_tree(&env).await;
 
-    let ep = env.client_tree.effective_pin_level(file_node.id);
+    let ep = env.client_tree.effective_pin_level(file_node.id).await;
     assert_eq!(ep, CacheTier::Full, "文件自身 pin_level 应覆盖父级");
 }
 
@@ -205,7 +207,7 @@ async fn test_effective_pin_deep_nesting() {
     reload_tree(&env).await;
 
     assert_eq!(
-        env.client_tree.effective_pin_level(file_node.id),
+        env.client_tree.effective_pin_level(file_node.id).await,
         CacheTier::Full,
         "深层嵌套应能继承祖父级 pin"
     );
@@ -216,7 +218,7 @@ async fn test_effective_pin_deep_nesting() {
     reload_tree(&env).await;
 
     assert_eq!(
-        env.client_tree.effective_pin_level(file_node.id),
+        env.client_tree.effective_pin_level(file_node.id).await,
         CacheTier::Resampled,
         "中间层 pin 应覆盖祖父级"
     );
@@ -232,7 +234,7 @@ async fn test_effective_pin_root_none() {
     do_bootstrap(&env).await;
 
     assert_eq!(
-        env.client_tree.effective_pin_level(file_node.id),
+        env.client_tree.effective_pin_level(file_node.id).await,
         CacheTier::None,
         "无任何 pin 设置时 effective_pin 应为 None"
     );
@@ -259,7 +261,7 @@ async fn test_list_pin_unsatisfied_basic() {
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache).await;
     assert_eq!(unsatisfied.len(), 2, "两个文件都应不满足 pin 要求");
 
     let ids: Vec<NodeId> = unsatisfied.iter().map(|(id, _, _, _)| *id).collect();
@@ -294,7 +296,7 @@ async fn test_list_pin_unsatisfied_already_satisfied() {
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache).await;
     assert!(
         unsatisfied.is_empty(),
         "content_tier >= pin_level 时不应出现在 unsatisfied 列表"
@@ -331,7 +333,7 @@ async fn test_pin_download_resampled() {
     .await;
 
     assert!(
-        env.client_cache.has_resampled(&blob.content_hash),
+        env.client_cache.has_resampled(&blob.content_hash).await,
         "resampled 文件应存在于缓存中"
     );
 }
@@ -361,7 +363,7 @@ async fn test_pin_download_full() {
     )
     .await;
 
-    assert!(env.client_cache.has_blob(&blob.content_hash));
+    assert!(env.client_cache.has_blob(&blob.content_hash).await);
 }
 
 /// 文件夹 pin 影响所有子文件
@@ -392,8 +394,8 @@ async fn test_folder_pin_downloads_children() {
     )
     .await;
 
-    assert!(env.client_cache.has_resampled(&b1.content_hash));
-    assert!(env.client_cache.has_resampled(&b2.content_hash));
+    assert!(env.client_cache.has_resampled(&b1.content_hash).await);
+    assert!(env.client_cache.has_resampled(&b2.content_hash).await);
 }
 
 // ---- 移动场景 ----
@@ -415,7 +417,7 @@ async fn test_move_file_into_pinned_folder() {
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache).await;
     assert!(
         unsatisfied.is_empty(),
         "unpinned 文件夹下的文件不应被要求下载"
@@ -426,7 +428,7 @@ async fn test_move_file_into_pinned_folder() {
         .unwrap();
     reload_tree(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache).await;
     assert_eq!(
         unsatisfied.len(),
         1,
@@ -455,6 +457,7 @@ async fn test_move_file_out_of_pinned_folder() {
     assert_eq!(
         env.client_tree
             .list_pin_unsatisfied(&env.client_cache)
+            .await
             .len(),
         1
     );
@@ -467,6 +470,7 @@ async fn test_move_file_out_of_pinned_folder() {
     assert!(
         env.client_tree
             .list_pin_unsatisfied(&env.client_cache)
+            .await
             .is_empty(),
         "移出 pinned 文件夹后不应再要求下载"
     );
@@ -492,6 +496,7 @@ async fn test_deleted_file_not_in_unsatisfied() {
     assert_eq!(
         env.client_tree
             .list_pin_unsatisfied(&env.client_cache)
+            .await
             .len(),
         1
     );
@@ -504,6 +509,7 @@ async fn test_deleted_file_not_in_unsatisfied() {
     assert!(
         env.client_tree
             .list_pin_unsatisfied(&env.client_cache)
+            .await
             .is_empty(),
         "删除后不应出现在 unsatisfied"
     );
@@ -529,7 +535,7 @@ async fn test_sync_new_file_inherits_pin() {
 
     do_pull(&env).await;
 
-    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache);
+    let unsatisfied = env.client_tree.list_pin_unsatisfied(&env.client_cache).await;
     let ids: Vec<NodeId> = unsatisfied.iter().map(|(id, _, _, _)| *id).collect();
     assert!(
         ids.contains(&new_file.id),
@@ -564,7 +570,7 @@ async fn test_full_sync_triggers_pin_download() {
     )
     .await;
 
-    assert!(env.client_cache.has_resampled(&blob.content_hash));
+    assert!(env.client_cache.has_resampled(&blob.content_hash).await);
     assert_eq!(pin_state.pending_count(), 0);
 }
 
@@ -630,8 +636,8 @@ async fn test_upgrade_pin_level_triggers_download() {
     )
     .await;
 
-    assert!(env.client_cache.has_resampled(&blob.content_hash));
-    assert!(!env.client_cache.has_blob(&blob.content_hash));
+    assert!(env.client_cache.has_resampled(&blob.content_hash).await);
+    assert!(!env.client_cache.has_blob(&blob.content_hash).await);
 
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::Full)
         .await
@@ -649,7 +655,7 @@ async fn test_upgrade_pin_level_triggers_download() {
     .await;
 
     assert!(
-        env.client_cache.has_blob(&blob.content_hash),
+        env.client_cache.has_blob(&blob.content_hash).await,
         "升级到 Full 后应下载原始文件"
     );
 }
@@ -679,7 +685,7 @@ async fn test_downgrade_pin_no_delete() {
     )
     .await;
 
-    assert!(env.client_cache.has_blob(&blob.content_hash));
+    assert!(env.client_cache.has_blob(&blob.content_hash).await);
 
     client::db::nodes::set_pin_level(&env.client_pool, file_node.id, CacheTier::None)
         .await
@@ -687,12 +693,13 @@ async fn test_downgrade_pin_no_delete() {
     reload_tree(&env).await;
 
     assert!(
-        env.client_cache.has_blob(&blob.content_hash),
+        env.client_cache.has_blob(&blob.content_hash).await,
         "降级 pin 不应删除已缓存内容"
     );
     assert!(
         env.client_tree
             .list_pin_unsatisfied(&env.client_cache)
+            .await
             .is_empty(),
         "降级后无 unsatisfied"
     );
@@ -725,5 +732,5 @@ async fn test_pin_non_image_file() {
     )
     .await;
 
-    assert!(env.client_cache.has_blob(&blob.content_hash));
+    assert!(env.client_cache.has_blob(&blob.content_hash).await);
 }

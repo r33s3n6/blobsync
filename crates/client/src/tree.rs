@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use domain::{
     BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, mime_supports_thumbnail, sort_nodes,
 };
+use tokio::sync::RwLock;
 
-use crate::cache::BlobCache;
+use crate::cache::{BlobCache, CacheState};
 use crate::db::nodes::ClientNode;
 
 /// blob 的元数据（从 DB 加载，缓存状态由 BlobCache 提供）
@@ -26,6 +27,7 @@ struct TreeData {
     nodes: HashMap<NodeId, ClientNode>,
     children: HashMap<Option<NodeId>, Vec<NodeId>>,
     blobs: HashMap<BlobId, BlobInfo>,
+    blob_nodes: HashMap<BlobId, Vec<NodeId>>,
 }
 
 impl TreeData {
@@ -34,16 +36,41 @@ impl TreeData {
             nodes: HashMap::new(),
             children: HashMap::new(),
             blobs: HashMap::new(),
+            blob_nodes: HashMap::new(),
         }
     }
 
-    fn rebuild_children_index(&mut self) {
+    fn rebuild_indexes(&mut self) {
         self.children.clear();
+        self.blob_nodes.clear();
         for (id, cn) in &self.nodes {
             self.children
                 .entry(cn.node.parent_id)
                 .or_default()
                 .push(*id);
+            if let Some(blob_id) = cn.node.blob_id {
+                self.blob_nodes.entry(blob_id).or_default().push(*id);
+            }
+        }
+    }
+
+    fn add_blob_ref(&mut self, node_id: NodeId, blob_id: Option<BlobId>) {
+        if let Some(blob_id) = blob_id {
+            self.blob_nodes.entry(blob_id).or_default().push(node_id);
+        }
+    }
+
+    fn remove_blob_ref(&mut self, node_id: NodeId, blob_id: Option<BlobId>) {
+        let Some(blob_id) = blob_id else {
+            return;
+        };
+        let mut should_remove = false;
+        if let Some(node_ids) = self.blob_nodes.get_mut(&blob_id) {
+            node_ids.retain(|&id| id != node_id);
+            should_remove = node_ids.is_empty();
+        }
+        if should_remove {
+            self.blob_nodes.remove(&blob_id);
         }
     }
 
@@ -77,6 +104,16 @@ impl TreeData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveValidation {
+    Valid,
+    NodeMissing,
+    ParentMissing,
+    SelfTarget,
+    ParentIsFile,
+    DescendantTarget,
+}
+
 impl NodeTree {
     pub fn new() -> Self {
         Self {
@@ -85,8 +122,8 @@ impl NodeTree {
     }
 
     /// 从已加载的节点列表和 blob 信息构建树
-    pub fn load(&self, nodes: Vec<ClientNode>, blobs: Vec<(BlobId, BlobInfo)>) {
-        let mut data = self.inner.write().unwrap();
+    pub async fn load(&self, nodes: Vec<ClientNode>, blobs: Vec<(BlobId, BlobInfo)>) {
+        let mut data = self.inner.write().await;
         data.nodes.clear();
         data.blobs.clear();
 
@@ -96,13 +133,14 @@ impl NodeTree {
         for (bid, info) in blobs {
             data.blobs.insert(bid, info);
         }
-        data.rebuild_children_index();
+        data.rebuild_indexes();
     }
 
     // ---- 读操作 ----
 
-    pub fn list_roots(&self, cache: &BlobCache) -> Vec<ClientNode> {
-        let data = self.inner.read().unwrap();
+    pub async fn list_roots(&self, cache: &BlobCache) -> Vec<ClientNode> {
+        let data = self.inner.read().await;
+        let cache_states = cache.read_states().await;
         let ids = match data.children.get(&None) {
             Some(ids) => ids.clone(),
             None => return vec![],
@@ -112,17 +150,18 @@ impl NodeTree {
             .filter_map(|id| data.nodes.get(id))
             .cloned()
             .collect();
-        Self::enrich_nodes(&data, cache, &mut result);
+        Self::enrich_nodes(&data, &cache_states, &mut result);
         result
     }
 
-    pub fn list_children(
+    pub async fn list_children(
         &self,
         parent_id: NodeId,
         sort: SortOrder,
         cache: &BlobCache,
     ) -> Vec<ClientNode> {
-        let data = self.inner.read().unwrap();
+        let data = self.inner.read().await;
+        let cache_states = cache.read_states().await;
         let ids = match data.children.get(&Some(parent_id)) {
             Some(ids) => ids.clone(),
             None => return vec![],
@@ -144,20 +183,58 @@ impl NodeTree {
                 .unwrap_or(usize::MAX)
         });
 
-        Self::enrich_nodes(&data, cache, &mut result);
+        Self::enrich_nodes(&data, &cache_states, &mut result);
         result
     }
 
-    pub fn get_by_id(&self, id: NodeId, cache: &BlobCache) -> Option<ClientNode> {
-        let data = self.inner.read().unwrap();
+    /// 按父节点自身排序方式列出子节点；父节点不存在时返回 None
+    pub async fn list_children_for_parent(
+        &self,
+        parent_id: NodeId,
+        cache: &BlobCache,
+    ) -> Option<Vec<ClientNode>> {
+        let data = self.inner.read().await;
+        let sort = data.nodes.get(&parent_id)?.node.sort_order;
+        let cache_states = cache.read_states().await;
+        let ids = data.children.get(&Some(parent_id)).cloned().unwrap_or_default();
+        let mut result: Vec<ClientNode> = ids
+            .iter()
+            .filter_map(|id| data.nodes.get(id))
+            .cloned()
+            .collect();
+
+        let mut inner: Vec<Node> = result.iter().map(|c| c.node.clone()).collect();
+        sort_nodes(&mut inner, sort);
+        let id_order: Vec<NodeId> = inner.iter().map(|n| n.id).collect();
+        result.sort_by_key(|c| {
+            id_order
+                .iter()
+                .position(|&id| id == c.node.id)
+                .unwrap_or(usize::MAX)
+        });
+
+        Self::enrich_nodes(&data, &cache_states, &mut result);
+        Some(result)
+    }
+
+    pub async fn get_by_id(&self, id: NodeId, cache: &BlobCache) -> Option<ClientNode> {
+        let data = self.inner.read().await;
+        let cache_states = cache.read_states().await;
         let mut node = data.nodes.get(&id)?.clone();
-        Self::enrich_single(&data, cache, &mut node);
+        Self::enrich_single(&data, &cache_states, &mut node);
         Some(node)
     }
 
+    /// 读取树中缓存的节点快照，不做 cache 相关 enrich。
+    pub async fn get_node_snapshot(&self, id: NodeId) -> Option<ClientNode> {
+        let data = self.inner.read().await;
+        data.nodes.get(&id).cloned()
+    }
+
     /// 搜索（文本匹配，简单场景走内存）
-    pub fn search(&self, q: &str, cache: &BlobCache) -> Vec<ClientNode> {
-        let data = self.inner.read().unwrap();
+    pub async fn search(&self, q: &str, cache: &BlobCache) -> Vec<ClientNode> {
+        let data = self.inner.read().await;
+        let cache_states = cache.read_states().await;
         let q_lower = q.to_lowercase();
         let mut result: Vec<ClientNode> = data
             .nodes
@@ -173,26 +250,77 @@ impl NodeTree {
             })
             .cloned()
             .collect();
-        Self::enrich_nodes(&data, cache, &mut result);
+        Self::enrich_nodes(&data, &cache_states, &mut result);
         result
     }
 
-    pub fn get_blob_info(&self, blob_id: BlobId) -> Option<BlobInfo> {
-        let data = self.inner.read().unwrap();
+    pub async fn get_blob_info(&self, blob_id: BlobId) -> Option<BlobInfo> {
+        let data = self.inner.read().await;
         data.blobs.get(&blob_id).cloned()
     }
 
-    pub fn effective_pin_level(&self, id: NodeId) -> CacheTier {
-        let data = self.inner.read().unwrap();
+    pub async fn effective_pin_level(&self, id: NodeId) -> CacheTier {
+        let data = self.inner.read().await;
         Self::compute_effective_pin(&data, id)
     }
 
+    /// 在一次读锁内计算引用该 blob 的所有节点的最大有效 pin。
+    pub async fn max_effective_pin_by_blob(&self, blob_id: BlobId) -> CacheTier {
+        let data = self.inner.read().await;
+        let Some(node_ids) = data.blob_nodes.get(&blob_id) else {
+            return CacheTier::None;
+        };
+        node_ids.iter().fold(CacheTier::None, |max_pin, node_id| {
+            max_pin.max(Self::compute_effective_pin(&data, *node_id))
+        })
+    }
+
+    /// 校验移动目标是否合法，避免在上层反复 get_by_id 走祖先链。
+    pub async fn validate_move_target(
+        &self,
+        node_id: NodeId,
+        new_parent_id: Option<NodeId>,
+    ) -> MoveValidation {
+        let data = self.inner.read().await;
+        if !data.nodes.contains_key(&node_id) {
+            return MoveValidation::NodeMissing;
+        }
+
+        let Some(parent_id) = new_parent_id else {
+            return MoveValidation::Valid;
+        };
+        if parent_id == node_id {
+            return MoveValidation::SelfTarget;
+        }
+
+        let Some(parent) = data.nodes.get(&parent_id) else {
+            return MoveValidation::ParentMissing;
+        };
+        if parent.node.node_type == NodeType::File {
+            return MoveValidation::ParentIsFile;
+        }
+
+        let mut cursor = Some(parent_id);
+        while let Some(current_id) = cursor {
+            if current_id == node_id {
+                return MoveValidation::DescendantTarget;
+            }
+            cursor = data
+                .nodes
+                .get(&current_id)
+                .and_then(|node| node.node.parent_id);
+        }
+
+        MoveValidation::Valid
+    }
+
     /// pin 不满足的文件：effective_pin > content_tier
-    pub fn list_pin_unsatisfied(
+    pub async fn list_pin_unsatisfied(
         &self,
         cache: &BlobCache,
     ) -> Vec<(NodeId, BlobId, CacheTier, CacheTier)> {
-        let data = self.inner.read().unwrap();
+        let data = self.inner.read().await;
+        let cache_states = cache.read_states().await;
         let mut result = Vec::new();
         for (id, cn) in &data.nodes {
             if cn.node.node_type != NodeType::File || cn.node.deleted {
@@ -208,7 +336,7 @@ impl NodeTree {
             let current = data
                 .blobs
                 .get(&blob_id)
-                .map(|info| cache.content_tier(&info.content_hash))
+                .map(|info| BlobCache::content_tier_in(&cache_states, &info.content_hash))
                 .unwrap_or(CacheTier::None);
             if current < effective {
                 result.push((*id, blob_id, effective, current));
@@ -235,12 +363,13 @@ impl NodeTree {
 
     // ---- 写操作 ----
 
-    pub fn upsert(&self, cn: ClientNode) {
-        let mut data = self.inner.write().unwrap();
+    pub async fn upsert(&self, cn: ClientNode) {
+        let mut data = self.inner.write().await;
         let id = cn.node.id;
         let parent_id = cn.node.parent_id;
+        let new_blob_id = cn.node.blob_id;
 
-        if let Some(old) = data.nodes.get(&id) {
+        if let Some(old) = data.nodes.get(&id).cloned() {
             if old.node.parent_id != parent_id {
                 let old_parent = old.node.parent_id;
                 if let Some(siblings) = data.children.get_mut(&old_parent) {
@@ -248,51 +377,57 @@ impl NodeTree {
                 }
                 data.children.entry(parent_id).or_default().push(id);
             }
+            if old.node.blob_id != new_blob_id {
+                data.remove_blob_ref(id, old.node.blob_id);
+                data.add_blob_ref(id, new_blob_id);
+            }
         } else {
             data.children.entry(parent_id).or_default().push(id);
+            data.add_blob_ref(id, new_blob_id);
         }
 
         data.nodes.insert(id, cn);
     }
 
-    pub fn remove(&self, id: NodeId) {
-        let mut data = self.inner.write().unwrap();
-        if let Some(cn) = data.nodes.remove(&id) {
+    pub async fn remove(&self, id: NodeId) {
+        let mut data = self.inner.write().await;
+        let mut stack = vec![id];
+        while let Some(current_id) = stack.pop() {
+            let Some(cn) = data.nodes.remove(&current_id) else {
+                continue;
+            };
             if let Some(siblings) = data.children.get_mut(&cn.node.parent_id) {
-                siblings.retain(|&nid| nid != id);
+                siblings.retain(|&nid| nid != current_id);
             }
-            if let Some(child_ids) = data.children.remove(&Some(id)) {
-                for cid in child_ids {
-                    data.nodes.remove(&cid);
-                }
+            data.remove_blob_ref(current_id, cn.node.blob_id);
+            if let Some(child_ids) = data.children.remove(&Some(current_id)) {
+                stack.extend(child_ids);
             }
         }
     }
 
-    pub fn set_blob_info(&self, blob_id: BlobId, info: BlobInfo) {
-        let mut data = self.inner.write().unwrap();
+    pub async fn set_blob_info(&self, blob_id: BlobId, info: BlobInfo) {
+        let mut data = self.inner.write().await;
         data.blobs.insert(blob_id, info);
-    }
-
-    /// 查找引用指定 blob 的节点
-    pub fn find_nodes_by_blob(&self, blob_id: BlobId) -> Vec<NodeId> {
-        let data = self.inner.read().unwrap();
-        data.nodes
-            .iter()
-            .filter(|(_, cn)| cn.node.blob_id == Some(blob_id))
-            .map(|(id, _)| *id)
-            .collect()
     }
 
     // ---- enrich ----
 
-    fn enrich_nodes(data: &TreeData, cache: &BlobCache, nodes: &mut [ClientNode]) {
+    fn enrich_nodes(
+        data: &TreeData,
+        cache_states: &HashMap<String, CacheState>,
+        nodes: &mut [ClientNode],
+    ) {
         for node in nodes.iter_mut() {
-            Self::enrich_single(data, cache, node);
+            Self::enrich_single(data, cache_states, node);
         }
     }
 
-    fn enrich_single(data: &TreeData, cache: &BlobCache, node: &mut ClientNode) {
+    fn enrich_single(
+        data: &TreeData,
+        cache_states: &HashMap<String, CacheState>,
+        node: &mut ClientNode,
+    ) {
         if node.node.node_type == NodeType::Folder {
             node.cover_blob_id = data.compute_cover(node.node.id);
         }
@@ -300,24 +435,28 @@ impl NodeTree {
         // content_tier + has_thumbnail 从 BlobCache 推算
         if let Some(blob_id) = node.node.blob_id {
             if let Some(info) = data.blobs.get(&blob_id) {
-                node.content_tier = cache.content_tier(&info.content_hash);
+                node.content_tier = BlobCache::content_tier_in(cache_states, &info.content_hash);
                 // 本地有缩略图，或服务端可提供（Pending/Done）
                 // 本地有缓存，或 MIME 类型支持（可从服务端获取）
-                node.has_thumbnail =
-                    cache.has_thumbnail(&info.content_hash) || mime_supports_thumbnail(&info.mime);
+                node.has_thumbnail = BlobCache::has_thumbnail_in(cache_states, &info.content_hash)
+                    || mime_supports_thumbnail(&info.mime);
             }
         } else if let Some(cover_id) = node.cover_blob_id {
             if let Some(info) = data.blobs.get(&cover_id) {
-                node.has_thumbnail =
-                    cache.has_thumbnail(&info.content_hash) || mime_supports_thumbnail(&info.mime);
+                node.has_thumbnail = BlobCache::has_thumbnail_in(cache_states, &info.content_hash)
+                    || mime_supports_thumbnail(&info.mime);
             }
         }
 
         node.effective_pin = Self::compute_effective_pin(data, node.node.id);
-        node.pin_satisfied = Self::compute_pin_satisfied(data, cache, node);
+        node.pin_satisfied = Self::compute_pin_satisfied(data, cache_states, node);
     }
 
-    fn compute_pin_satisfied(data: &TreeData, cache: &BlobCache, node: &ClientNode) -> bool {
+    fn compute_pin_satisfied(
+        data: &TreeData,
+        cache_states: &HashMap<String, CacheState>,
+        node: &ClientNode,
+    ) -> bool {
         let effective = node.effective_pin;
         if effective == CacheTier::None {
             return true;
@@ -325,10 +464,14 @@ impl NodeTree {
         if node.node.node_type == NodeType::File {
             return node.content_tier >= effective;
         }
-        Self::folder_pin_satisfied(data, cache, node.node.id)
+        Self::folder_pin_satisfied(data, cache_states, node.node.id)
     }
 
-    fn folder_pin_satisfied(data: &TreeData, cache: &BlobCache, folder_id: NodeId) -> bool {
+    fn folder_pin_satisfied(
+        data: &TreeData,
+        cache_states: &HashMap<String, CacheState>,
+        folder_id: NodeId,
+    ) -> bool {
         let Some(child_ids) = data.children.get(&Some(folder_id)) else {
             return true;
         };
@@ -348,12 +491,12 @@ impl NodeTree {
                     .node
                     .blob_id
                     .and_then(|bid| data.blobs.get(&bid))
-                    .map(|info| cache.content_tier(&info.content_hash))
+                    .map(|info| BlobCache::content_tier_in(cache_states, &info.content_hash))
                     .unwrap_or(CacheTier::None);
                 if current < ep {
                     return false;
                 }
-            } else if !Self::folder_pin_satisfied(data, cache, cid) {
+            } else if !Self::folder_pin_satisfied(data, cache_states, cid) {
                 return false;
             }
         }

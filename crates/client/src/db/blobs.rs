@@ -1,5 +1,5 @@
 use chrono::Utc;
-use domain::{Blob, BlobId, VariantStatus};
+use domain::{BlobFact, BlobId};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -33,23 +33,19 @@ struct BlobRow {
 }
 
 impl BlobRow {
-    fn into_blob(self) -> anyhow::Result<Blob> {
-        let mime = self.mime.clone();
-        Ok(Blob {
+    fn into_blob(self) -> anyhow::Result<BlobFact> {
+        Ok(BlobFact {
             id: BlobId(uuid_from_blob(self.id)?),
             content_hash: self.content_hash,
             size_bytes: self.size_bytes,
-            mime,
+            mime: self.mime,
             ext: self.ext,
-            // 客户端不存储服务端变体状态，按 MIME 推导初始值
-            thumbnail_status: VariantStatus::initial_thumbnail(&self.mime),
-            resampled_status: VariantStatus::initial_resampled(&self.mime),
             created_at: ts_from(self.created_at),
         })
     }
 }
 
-pub async fn insert(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
+pub async fn insert(pool: &SqlitePool, blob: &BlobFact) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT OR IGNORE INTO blobs (id, content_hash, size_bytes, mime, ext, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -65,7 +61,7 @@ pub async fn insert(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<Blob>> {
+pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<BlobFact>> {
     let row = sqlx::query_as::<_, BlobRow>("SELECT * FROM blobs WHERE id = ?")
         .bind(id.0.as_bytes().as_slice())
         .fetch_optional(pool)
@@ -73,7 +69,7 @@ pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<
     row.map(|r| r.into_blob()).transpose()
 }
 
-pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Option<Blob>> {
+pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Option<BlobFact>> {
     let row = sqlx::query_as::<_, BlobRow>("SELECT * FROM blobs WHERE content_hash = ?")
         .bind(hash)
         .fetch_optional(pool)
@@ -81,13 +77,14 @@ pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Optio
     row.map(|r| r.into_blob()).transpose()
 }
 
-/// 从服务端同步 blob（blob 视为 immutable，不更新服务端内部变体状态）
-pub async fn upsert_from_server(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
+pub async fn upsert_from_server(pool: &SqlitePool, blob: &BlobFact) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO blobs (id, content_hash, size_bytes, mime, ext, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+                 VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
-           ext = COALESCE(NULLIF(excluded.ext, ''), blobs.ext)",
+                     size_bytes = excluded.size_bytes,
+                     mime = excluded.mime,
+                     ext = COALESCE(NULLIF(excluded.ext, ''), blobs.ext)",
     )
     .bind(blob.id.0.as_bytes().as_slice())
     .bind(&blob.content_hash)

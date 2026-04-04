@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{ClientEnv, TestEnv, create_client, setup};
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
+use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, SyncStatus, VariantStatus};
 use rand::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -61,7 +61,9 @@ impl TestHarness {
         let active = client::db::nodes::list_all(&c.pool).await.unwrap();
         let folders: Vec<_> = active
             .iter()
-            .filter(|n| n.node.node_type == NodeType::Folder)
+            .filter(|n| {
+                n.node.node_type == NodeType::Folder && n.sync_status != SyncStatus::ConflictLocal
+            })
             .collect();
 
         let parent_id = if folders.is_empty() || self.rng.gen_bool(0.3) {
@@ -95,15 +97,9 @@ impl TestHarness {
         client::db::nodes::insert(&c.pool, &node, domain::SyncStatus::LocalOnly)
             .await
             .unwrap();
-        client::db::ops::add(
-            &c.pool,
-            &node.id.to_string(),
-            0,
-            &serde_json::to_string(&node).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
+        client::pending::enqueue_create(&c.pool, &node)
+            .await
+            .unwrap();
     }
 
     pub async fn client_import_file(&mut self, client_idx: usize) {
@@ -124,7 +120,9 @@ impl TestHarness {
         let active = client::db::nodes::list_all(&c.pool).await.unwrap();
         let folders: Vec<_> = active
             .iter()
-            .filter(|n| n.node.node_type == NodeType::Folder)
+            .filter(|n| {
+                n.node.node_type == NodeType::Folder && n.sync_status != SyncStatus::ConflictLocal
+            })
             .collect();
         let parent_id = if folders.is_empty() || self.rng.gen_bool(0.3) {
             None
@@ -133,8 +131,12 @@ impl TestHarness {
         };
 
         client::import::import_directory(
-            &c.pool, &c.cache, &c.tree, &c.broadcaster,
-            import_dir.path(), parent_id,
+            &c.pool,
+            &c.cache,
+            &c.tree,
+            &c.broadcaster,
+            import_dir.path(),
+            parent_id,
         )
         .await
         .unwrap();
@@ -142,7 +144,12 @@ impl TestHarness {
 
     pub async fn client_update_rating(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
-        let active = client::db::nodes::list_all(&c.pool).await.unwrap();
+        let active: Vec<_> = client::db::nodes::list_all(&c.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.sync_status != SyncStatus::ConflictLocal)
+            .collect();
         if active.is_empty() {
             return;
         }
@@ -164,21 +171,21 @@ impl TestHarness {
                 .await
                 .unwrap()
         {
-            client::db::ops::add(
-                &c.pool,
-                &target.node.id.to_string(),
-                1,
-                &serde_json::to_string(&updated.node).unwrap(),
-                Some(target.node.version),
-            )
-            .await
-            .unwrap();
+            let _ = updated;
+            client::pending::enqueue_update(&c.pool, target.node.id, &upd, target.node.version)
+                .await
+                .unwrap();
         }
     }
 
     pub async fn client_rename(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
-        let active = client::db::nodes::list_all(&c.pool).await.unwrap();
+        let active: Vec<_> = client::db::nodes::list_all(&c.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.sync_status != SyncStatus::ConflictLocal)
+            .collect();
         if active.is_empty() {
             return;
         }
@@ -196,21 +203,21 @@ impl TestHarness {
                 .await
                 .unwrap()
         {
-            client::db::ops::add(
-                &c.pool,
-                &target.node.id.to_string(),
-                1,
-                &serde_json::to_string(&updated.node).unwrap(),
-                Some(target.node.version),
-            )
-            .await
-            .unwrap();
+            let _ = updated;
+            client::pending::enqueue_update(&c.pool, target.node.id, &upd, target.node.version)
+                .await
+                .unwrap();
         }
     }
 
     pub async fn client_delete(&mut self, client_idx: usize) {
         let c = &self.clients[client_idx].env;
-        let active = client::db::nodes::list_all(&c.pool).await.unwrap();
+        let active: Vec<_> = client::db::nodes::list_all(&c.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.sync_status != SyncStatus::ConflictLocal)
+            .collect();
         if active.is_empty() {
             return;
         }
@@ -218,7 +225,7 @@ impl TestHarness {
         client::db::nodes::soft_delete(&c.pool, target.node.id)
             .await
             .unwrap();
-        client::db::ops::add(&c.pool, &target.node.id.to_string(), 2, "{}", None)
+        client::pending::enqueue_delete(&c.pool, target.node.id, target.node.version)
             .await
             .unwrap();
     }
@@ -231,15 +238,17 @@ impl TestHarness {
         let content = format!("srv_file_{}_{}", self.round, self.rng.next_u64()).into_bytes();
         let (hash, _) = blob_store.store(&content).await.unwrap();
 
-        let blob = Blob {
-            id: BlobId::new(),
-            content_hash: hash,
-            size_bytes: content.len() as i64,
-            mime: "text/plain".to_string(),
-            ext: "txt".to_string(),
+        let blob = ServerBlob {
+            fact: BlobFact {
+                id: BlobId::new(),
+                content_hash: hash,
+                size_bytes: content.len() as i64,
+                mime: "text/plain".to_string(),
+                ext: "txt".to_string(),
+                created_at: chrono::Utc::now(),
+            },
             thumbnail_status: VariantStatus::None,
             resampled_status: VariantStatus::None,
-            created_at: chrono::Utc::now(),
         };
         server::db::blobs::insert(&self.server_pool, &blob)
             .await
@@ -343,7 +352,7 @@ impl TestHarness {
                 name: None,
                 remark: None,
                 tags: None,
-                rating,
+                rating: Some(rating),
                 sort_order: None,
             },
         )
@@ -415,8 +424,11 @@ impl TestHarness {
     pub async fn sync_all(&self) {
         for c in &self.clients {
             client::sync::full_sync(
-                &c.env.pool, &c.env.cache, &c.env.tree,
-                &self.server_url, &c.env.broadcaster,
+                &c.env.pool,
+                &c.env.cache,
+                &c.env.tree,
+                &self.server_url,
+                &c.env.broadcaster,
             )
             .await
             .unwrap();
@@ -429,6 +441,7 @@ impl TestHarness {
             .unwrap();
         let mut snaps: Vec<NodeSnapshot> = all
             .into_iter()
+            .filter(|cn| cn.sync_status == SyncStatus::Synced)
             .map(|cn| NodeSnapshot {
                 id: cn.node.id,
                 parent_id: cn.node.parent_id,

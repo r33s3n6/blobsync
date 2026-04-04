@@ -1,34 +1,38 @@
 use chrono::Utc;
+use domain::NodeChangeKind;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
 pub struct PendingOp {
     pub op_id: String,
     pub entity_id: String,
-    pub op_type: i32,
+    pub op_type: NodeChangeKind,
     pub payload: String,
     pub base_version: Option<i64>,
+    pub base_seq: Option<i64>,
     pub status: i32,
 }
 
 pub async fn add(
     pool: &SqlitePool,
     entity_id: &str,
-    op_type: i32,
+    op_type: NodeChangeKind,
     payload: &str,
     base_version: Option<i64>,
+    base_seq: Option<i64>,
 ) -> anyhow::Result<()> {
     let op_id = Uuid::now_v7().to_string();
     let now = Utc::now().timestamp_millis();
     sqlx::query(
-        "INSERT INTO pending_ops (op_id, entity_id, op_type, payload, base_version, status, retry_count, created_at)
-         VALUES (?, ?, ?, ?, ?, 0, 0, ?)",
+        "INSERT INTO pending_ops (op_id, entity_id, op_type, payload, base_version, base_seq, status, retry_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)",
     )
     .bind(&op_id)
     .bind(entity_id)
-    .bind(op_type)
+    .bind(op_type.as_i32())
     .bind(payload)
     .bind(base_version)
+    .bind(base_seq)
     .bind(now)
     .execute(pool)
     .await?;
@@ -36,8 +40,8 @@ pub async fn add(
 }
 
 pub async fn list_pending(pool: &SqlitePool) -> anyhow::Result<Vec<PendingOp>> {
-    let rows: Vec<(String, String, i32, String, Option<i64>, i32)> = sqlx::query_as(
-        "SELECT op_id, entity_id, op_type, payload, base_version, status
+    let rows: Vec<(String, String, i32, String, Option<i64>, Option<i64>, i32)> = sqlx::query_as(
+        "SELECT op_id, entity_id, op_type, payload, base_version, base_seq, status
          FROM pending_ops WHERE status = 0 ORDER BY created_at ASC",
     )
     .fetch_all(pool)
@@ -46,12 +50,13 @@ pub async fn list_pending(pool: &SqlitePool) -> anyhow::Result<Vec<PendingOp>> {
     Ok(rows
         .into_iter()
         .map(
-            |(op_id, entity_id, op_type, payload, base_version, status)| PendingOp {
+            |(op_id, entity_id, op_type, payload, base_version, base_seq, status)| PendingOp {
                 op_id,
                 entity_id,
-                op_type,
+                op_type: NodeChangeKind::from_i32(op_type),
                 payload,
                 base_version,
+                base_seq,
                 status,
             },
         )

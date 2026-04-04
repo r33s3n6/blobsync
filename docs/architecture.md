@@ -69,14 +69,18 @@ client-webui/   # React SPA，WebSocket 实时更新
 
 - `NodeId`, `BlobId`: UUID v7（时间有序 + 全局唯一）
 - `Node`: id, parent_id, name, node_type, blob_id, sort_order, remark, tags, rating, version, deleted, created_at, updated_at
-- `Blob`: id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, created_at
+- `BlobFact`: id, content_hash, size_bytes, mime, ext, created_at
+  - 与同步协议共享，只包含不可变事实
   - `storage_key()`, `thumbnail_key()`, `resampled_key()` 从 content_hash 确定性推导
+- `ServerBlob`: `BlobFact` + `thumbnail_status` + `resampled_status`
+  - 仅服务端使用，表示本地派生变体状态
   - `thumbnail_status`/`resampled_status`: 三值状态 `VariantStatus`
     - `None(0)`: 不可能生成（MIME 类型不支持）
     - `Pending(1)`: 等待生成（已排队或后台任务尚未完成）
     - `Done(2)`: 已生成
   - 初始值由 MIME 类型决定：image/* → Pending/Pending，video/* → Pending/None，其他 → None/None
-- `SyncStatus`: Synced / LocalOnly / Modified / PendingDelete
+- `SyncStatus`: Synced / LocalOnly / Modified / PendingDelete / ConflictLocal
+  - `ConflictLocal` 表示纯本地 conflict 节点，绝不进入同步协议
 - `CacheTier`: None / Resampled / Full
   - 用于 `pin_level`（期望保留级别）和运行时 `content_tier`（实际缓存级别）
   - pin_level=None 表示"继承父级"，根节点默认无 pin
@@ -90,45 +94,65 @@ client-webui/   # React SPA，WebSocket 实时更新
 - **变体生成**: 后台任务。图片 → thumbnail(300px WebP) + resampled(1280px WebP)；视频 → 仅 thumbnail(ffmpeg)；其他 → 无变体。完成后标记 blobs.thumbnail_status/resampled_status = Done
 - **按需生成**: 客户端请求缩略图/resampled 时，服务端如尚未生成则当场生成（与后台任务幂等，无 race 问题）
 - **API**: 节点 CRUD, 目录导入, blob 上传/下载/变体, bootstrap 全量快照, 增量变更, push
-- **Bootstrap 响应**: 包含 nodes + blobs（含 thumbnail_status/resampled_status）+ latest_seq
+- **Bootstrap 响应**: 包含 nodes + blobs 的不可变事实字段 + latest_seq
 - **增量变更响应**: 包含 change entries + 相关 blobs
+  - 不传播 blob 的 thumbnail/resampled 状态；它们是服务端本地派生状态，不进入同步协议
 
 ### client
 
 **投影 DB（仅 facts）**:
 - `nodes`: server 结构 + sync_status, pin_level（本地状态）
-- `blobs`: id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, needs_upload, created_at
-  - `thumbnail_status`/`resampled_status`: 从服务端同步的三值状态
-  - 客户端逻辑：status=None → 不尝试获取；Pending/Done → 缺少时直接向服务端请求
+- `blobs`: id, content_hash, size_bytes, mime, ext, needs_upload, created_at
+  - 只存不可变事实字段；thumbnail/resampled 状态不属于客户端同步事实
+  - 客户端逻辑：本地有原始内容时优先本地生成缩略图/resampled；本地没有时按 MIME 直接向服务端请求，失败则按后台重试处理
   - 本地缓存状态 **不存 DB**，从文件系统推导
 - `pending_ops`: 离线操作队列
-- `sync_state`: key-value（sync_seq, bootstrap_done）
+  - payload 使用共享协议类型：`Create(Node)` / `UpdateMetadata(NodeMetadataPatch)` / `Delete` / `Move`
+  - `NodeMetadataPatch` 必须保留字段缺失、显式 `null`、显式赋值三种语义，避免 remark/rating 之类 nullable 字段在 push 时丢失“清空”语义
+  - `Delete` / `Move` 额外记录 `base_seq`，用于检测“删祖先 vs 改后代”这类子树结构冲突
+- `sync_state`: key-value（sync_seq, bootstrap_done, force_bootstrap）
 
 **BlobCache（文件系统即真相）**:
 - 三个目录: `cache/thumbs/`, `cache/resampled/`, `cache/blobs/`
-- 启动时扫描文件系统，构建 `HashMap<String, LocalCacheState>`（keyed by content_hash）
+- 启动时扫描文件系统，构建 `RwLock<HashMap<String, LocalCacheState>>`（keyed by content_hash）
 - 下载文件后更新内存 map
 - 崩溃恢复：重启时文件系统扫描自动恢复正确状态
 - 所有 blob 下载校验 content_hash
 
 **NodeTree（内存索引）**:
 - `HashMap<NodeId, ClientNode>` + `HashMap<Option<NodeId>, Vec<NodeId>>` + blob 信息
+- 额外维护 blob -> node 的反向索引，避免 blob 相关判定在上层反复扫描/反复加锁
 - 读操作 O(1)，写操作 write-through
 - 节点 enrichment 包含计算字段：content_tier, effective_pin, cover_blob_id, pin_satisfied
 - content_tier 从 BlobCache 内存 map 查询
+- 像“按父节点列子节点”“校验 move 目标”“计算某个 blob 的最大有效 pin”这类组合查询必须收敛在 NodeTree 内部完成；调用方不要自己串多次 tree 查询
+
+**应用服务层（client/services）**:
+- node/blob/sync 业务逻辑放在服务层，HTTP handler 只负责 axum 参数提取与响应封装
+- 后续若接入 iOS bridge、桌面端命令或其他本地调用入口，直接复用同一批服务函数，不再复制一套 handler 里的业务逻辑
+- transport 层不得直接编排 DB/tree/cache 的多步业务流程；这类流程统一下沉到 service
 
 **同步引擎**:
 - `bootstrap()`: 全量拉取 nodes + blobs，存 DB，重建内存
 - `incremental_pull()`: 基于 change_log seq 分页拉取，携带 blob 元数据
 - `push_blobs()`: 上传 needs_upload 的本地 blob
-- `push_changes()`: 推送 pending_ops，冲突时 server-wins
+- `push_changes()`: 推送 pending_ops
+  - 元数据冲突：服务端为准，同时在原位置旁边保留一个纯本地副本
+  - 结构冲突（move/delete 或无效目标）：服务端为准，同时把本地视角的子树落到纯本地 `conflict/...` 树下
+  - 能自动保留的冲突会直接清理 pending；不能自动解释的拒绝才继续保留 pending
 - `full_sync()`: push_blobs → push_changes → incremental_pull
+  - 若结构冲突要求 authoritative 重建，则下一轮 pull 会强制退回 bootstrap 快照
+- pull 完成后要做一次 pending reconcile：已经被服务端结果覆盖、或本地节点已消失/重新回到 Synced 的 op 必须自动清理，避免僵尸 pending_ops
 - 所有网络操作：失败重试 + 指数退避
+
+**冲突节点约束**:
+- conflict 树节点使用 `ConflictLocal`，它们是纯本地对象
+- 用户后续对 conflict 树的增删改移动仍然只影响本地，不会重新进入 pending_ops
+- 随机一致性测试只比较 `SyncStatus::Synced` 的共享视图；`ConflictLocal` 允许在不同客户端存在不同内容
 
 **Pin 下载**:
 - 后台循环，扫描 pin_unsatisfied（effective_pin > content_tier 的文件）
-- 图片 pin=Resampled 且服务端 resampled_status!=None → 下载 resampled
-- 图片 pin=Resampled 但服务端 resampled_status=None → 下载 original
+- 图片 pin=Resampled → 直接尝试下载 resampled；若服务端尚未就绪则等待下一轮重试
 - 非图片或 pin=Full → 下载 original
 - 网络失败指数退避（5s → 120s）
 
@@ -216,8 +240,6 @@ CREATE TABLE blobs (
     size_bytes INTEGER NOT NULL,
     mime TEXT NOT NULL,
     ext TEXT NOT NULL,
-    thumbnail_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
-    resampled_status INTEGER NOT NULL DEFAULT 0,   -- 0=none, 1=pending, 2=done
     needs_upload INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
@@ -228,6 +250,7 @@ CREATE TABLE pending_ops (
     op_type INTEGER NOT NULL,
     payload TEXT NOT NULL,
     base_version INTEGER,
+  base_seq INTEGER,
     status INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
@@ -341,6 +364,9 @@ Node `deleted` 标记，递归删除为每个后代写 change_log，确保增量
 
 ### 版本冲突
 Push 携带 base_version，服务端检查一致性。冲突策略: server-wins。
+
+- `Conflict`: 服务端明确给出冲突版本，客户端丢弃该 op，并在后续 pull 中接受服务端版本
+- `Rejected`: 不是版本冲突，而是当前请求无法应用（如节点已不存在、payload 非法）；客户端不能直接丢弃，必须等后续 reconcile 判定该 op 是否已被服务端状态覆盖
 
 ### Pin 继承
 文件夹 pin_level 作为子节点的继承基准。`effective_pin_level` 向上遍历祖先链计算，深层设置覆盖浅层。

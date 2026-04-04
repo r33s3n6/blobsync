@@ -1,6 +1,7 @@
 mod common;
 
 use common::{create_server_folder, setup};
+use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, VariantStatus};
 
 /// bootstrap：空服务端 → 空客户端
 #[tokio::test]
@@ -39,15 +40,14 @@ async fn test_bootstrap_with_nodes() {
     .unwrap();
     assert_eq!(summary.synced_nodes, 2);
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].node.name, "Root");
 
-    let children = env.client_tree.list_children(
-        root.id,
-        domain::SortOrder::default(),
-        &env.client_cache,
-    );
+    let children = env
+        .client_tree
+        .list_children(root.id, domain::SortOrder::default(), &env.client_cache)
+        .await;
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].node.name, "Child");
 }
@@ -80,7 +80,7 @@ async fn test_incremental_pull_after_bootstrap() {
     .unwrap();
     assert!(summary.synced_nodes >= 1);
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert!(roots.iter().any(|n| n.node.name == "NewFolder"));
 }
 
@@ -101,7 +101,7 @@ async fn test_incremental_detects_delete() {
     .await
     .unwrap();
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert_eq!(roots.len(), 1);
 
     server::db::nodes::soft_delete(&env.server_pool, folder.id)
@@ -118,7 +118,7 @@ async fn test_incremental_detects_delete() {
     .await
     .unwrap();
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert!(roots.is_empty());
 }
 
@@ -150,7 +150,7 @@ async fn test_full_sync() {
     .unwrap();
     assert!(summary.synced_nodes >= 1);
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert!(roots.iter().any(|n| n.node.name == "ServerSide"));
 }
 
@@ -192,7 +192,7 @@ async fn test_bootstrap_idempotent() {
     .await
     .unwrap();
 
-    let roots = env.client_tree.list_roots(&env.client_cache);
+    let roots = env.client_tree.list_roots(&env.client_cache).await;
     assert_eq!(roots.len(), 1);
 }
 
@@ -248,4 +248,94 @@ async fn test_server_update_syncs_to_client() {
         .unwrap()
         .unwrap();
     assert_eq!(after.node.name, "Renamed", "增量同步应更新节点名称");
+}
+
+#[tokio::test]
+async fn test_blob_variant_status_change_does_not_emit_sync_change() {
+    let env = setup().await;
+
+    let blob = ServerBlob {
+        fact: BlobFact {
+            id: BlobId::new(),
+            content_hash: "11".repeat(32),
+            size_bytes: 4,
+            mime: "image/png".to_string(),
+            ext: "png".to_string(),
+            created_at: chrono::Utc::now(),
+        },
+        thumbnail_status: VariantStatus::Pending,
+        resampled_status: VariantStatus::Pending,
+    };
+    server::db::blobs::insert(&env.server_pool, &blob)
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now();
+    let node = Node {
+        id: NodeId::new(),
+        parent_id: None,
+        name: "photo.png".to_string(),
+        node_type: NodeType::File,
+        blob_id: Some(blob.id),
+        sort_order: SortOrder::default(),
+        remark: None,
+        tags: vec![],
+        rating: None,
+        version: 1,
+        deleted: false,
+        created_at: now,
+        updated_at: now,
+    };
+    server::db::nodes::insert(&env.server_pool, &node)
+        .await
+        .unwrap();
+
+    client::sync::bootstrap(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+
+    let before = client::db::blobs::find_by_id(&env.client_pool, blob.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.content_hash, blob.content_hash);
+
+    let seq_before = server::db::nodes::latest_seq(&env.server_pool)
+        .await
+        .unwrap();
+
+    server::db::blobs::set_thumbnail_status(&env.server_pool, blob.id, VariantStatus::Done)
+        .await
+        .unwrap();
+
+    let seq_after = server::db::nodes::latest_seq(&env.server_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        seq_after, seq_before,
+        "blob 变体状态变化不应写入 node change_log"
+    );
+
+    let summary = client::sync::incremental_pull(
+        &env.client_pool,
+        &env.client_cache,
+        &env.client_tree,
+        &env.server_url,
+        &env.broadcaster,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.synced_nodes, 0);
+
+    let after = client::db::blobs::find_by_id(&env.client_pool, blob.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after, before);
 }

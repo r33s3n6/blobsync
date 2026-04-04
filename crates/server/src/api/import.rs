@@ -3,7 +3,7 @@ use std::path::Path;
 use axum::extract::State;
 use axum::Json;
 use chrono::Utc;
-use domain::{Blob, BlobId, Node, NodeId, NodeType, SortOrder, VariantStatus};
+use domain::{BlobFact, BlobId, Node, NodeId, NodeType, ServerBlob, SortOrder, VariantStatus};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -168,15 +168,17 @@ async fn do_import(
                         .to_lowercase();
 
                     let new_blob_id = BlobId::new();
-                    let blob = Blob {
-                        id: new_blob_id,
-                        content_hash: content_hash.clone(),
-                        size_bytes: size,
-                        mime: mime.clone(),
-                        ext,
+                    let blob = ServerBlob {
+                        fact: BlobFact {
+                            id: new_blob_id,
+                            content_hash: content_hash.clone(),
+                            size_bytes: size,
+                            mime: mime.clone(),
+                            ext,
+                            created_at: now,
+                        },
                         thumbnail_status: VariantStatus::initial_thumbnail(&mime),
                         resampled_status: VariantStatus::initial_resampled(&mime),
-                        created_at: now,
                     };
                     db::blobs::insert(&state.db, &blob).await?;
 

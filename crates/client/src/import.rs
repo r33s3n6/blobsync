@@ -1,12 +1,13 @@
 use std::path::Path;
 
 use chrono::Utc;
-use domain::{Blob, BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus};
+use domain::{BlobFact, BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus};
 use sqlx::SqlitePool;
 use walkdir::WalkDir;
 
 use crate::cache::BlobCache;
 use crate::db;
+use crate::pending;
 use crate::tree::{BlobInfo, NodeTree};
 use crate::ws::{Broadcaster, WsEvent};
 
@@ -23,6 +24,19 @@ pub async fn import_directory(
     if !source.is_dir() {
         anyhow::bail!("源路径不是目录: {}", source.display());
     }
+
+    let pure_local = match parent_id {
+        Some(pid) => db::nodes::get_by_id(pool, pid)
+            .await?
+            .map(|node| node.sync_status == SyncStatus::ConflictLocal)
+            .unwrap_or(false),
+        None => false,
+    };
+    let new_node_status = if pure_local {
+        SyncStatus::ConflictLocal
+    } else {
+        SyncStatus::LocalOnly
+    };
 
     let mut created = Vec::new();
     let mut dir_map = std::collections::HashMap::new();
@@ -58,24 +72,19 @@ pub async fn import_directory(
                 created_at: now,
                 updated_at: now,
             };
-            db::nodes::insert(pool, &node, SyncStatus::LocalOnly).await?;
+            db::nodes::insert(pool, &node, new_node_status).await?;
             let is_top_level = this_parent_id == parent_id;
-            if is_top_level {
+            if is_top_level && new_node_status != SyncStatus::ConflictLocal {
                 db::nodes::set_pin_level(pool, node_id, CacheTier::Full).await?;
             }
-            db::ops::add(
-                pool,
-                &node.id.to_string(),
-                0,
-                &serde_json::to_string(&node)?,
-                None,
-            )
-            .await?;
+            if new_node_status != SyncStatus::ConflictLocal {
+                pending::enqueue_create(pool, &node).await?;
+            }
             dir_map.insert(path.to_path_buf(), Some(node_id));
 
             // 更新内存树
             if let Ok(Some(cn)) = db::nodes::get_by_id(pool, node_id).await {
-                tree.upsert(cn);
+                tree.upsert(cn).await;
             }
 
             created.push(node);
@@ -98,14 +107,12 @@ pub async fn import_directory(
                         .extension()
                         .map(|e| e.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    let blob = Blob {
+                    let blob = BlobFact {
                         id: BlobId::new(),
                         content_hash: hash.clone(),
                         size_bytes: data.len() as i64,
                         mime: mime.clone(),
                         ext,
-                        thumbnail_status: domain::VariantStatus::initial_thumbnail(&mime),
-                        resampled_status: domain::VariantStatus::initial_resampled(&mime),
                         created_at: Utc::now(),
                     };
                     db::blobs::insert(pool, &blob).await?;
@@ -113,7 +120,9 @@ pub async fn import_directory(
                 }
             };
 
-            db::blobs::mark_needs_upload(pool, blob.id).await?;
+            if new_node_status != SyncStatus::ConflictLocal {
+                db::blobs::mark_needs_upload(pool, blob.id).await?;
+            }
 
             let node_id = NodeId::new();
             let now = Utc::now();
@@ -132,15 +141,10 @@ pub async fn import_directory(
                 created_at: now,
                 updated_at: now,
             };
-            db::nodes::insert(pool, &node, SyncStatus::LocalOnly).await?;
-            db::ops::add(
-                pool,
-                &node.id.to_string(),
-                0,
-                &serde_json::to_string(&node)?,
-                None,
-            )
-            .await?;
+            db::nodes::insert(pool, &node, new_node_status).await?;
+            if new_node_status != SyncStatus::ConflictLocal {
+                pending::enqueue_create(pool, &node).await?;
+            }
 
             // 更新内存树
             tree.set_blob_info(
@@ -149,9 +153,10 @@ pub async fn import_directory(
                     content_hash: blob.content_hash.clone(),
                     mime: blob.mime.clone(),
                 },
-            );
+            )
+            .await;
             if let Ok(Some(cn)) = db::nodes::get_by_id(pool, node_id).await {
-                tree.upsert(cn);
+                tree.upsert(cn).await;
             }
 
             created.push(node);

@@ -151,14 +151,6 @@ pub async fn create_client_folder(
     client::db::nodes::insert(pool, &node, domain::SyncStatus::LocalOnly)
         .await
         .unwrap();
-    client::db::ops::add(
-        pool,
-        &node.id.to_string(),
-        0,
-        &serde_json::to_string(&node).unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
+    client::pending::enqueue_create(pool, &node).await.unwrap();
     node
 }

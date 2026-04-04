@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use domain::{Blob, BlobId, VariantStatus};
+use domain::{BlobFact, BlobId, ServerBlob, VariantStatus};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -31,21 +31,23 @@ struct BlobRow {
 }
 
 impl BlobRow {
-    fn into_blob(self) -> anyhow::Result<Blob> {
-        Ok(Blob {
-            id: BlobId(uuid_from_blob(self.id)?),
-            content_hash: self.content_hash,
-            size_bytes: self.size_bytes,
-            mime: self.mime,
-            ext: self.ext,
+    fn into_blob(self) -> anyhow::Result<ServerBlob> {
+        Ok(ServerBlob {
+            fact: BlobFact {
+                id: BlobId(uuid_from_blob(self.id)?),
+                content_hash: self.content_hash,
+                size_bytes: self.size_bytes,
+                mime: self.mime,
+                ext: self.ext,
+                created_at: ts_from_millis(self.created_at),
+            },
             thumbnail_status: VariantStatus::from_i32(self.thumbnail_status),
             resampled_status: VariantStatus::from_i32(self.resampled_status),
-            created_at: ts_from_millis(self.created_at),
         })
     }
 }
 
-pub async fn insert(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
+pub async fn insert(pool: &SqlitePool, blob: &ServerBlob) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO blobs (id, content_hash, size_bytes, mime, ext, thumbnail_status, resampled_status, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -63,7 +65,7 @@ pub async fn insert(pool: &SqlitePool, blob: &Blob) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Option<Blob>> {
+pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Option<ServerBlob>> {
     let row = sqlx::query_as::<_, BlobRow>("SELECT * FROM blobs WHERE content_hash = ?")
         .bind(hash)
         .fetch_optional(pool)
@@ -71,7 +73,7 @@ pub async fn find_by_hash(pool: &SqlitePool, hash: &str) -> anyhow::Result<Optio
     row.map(|r| r.into_blob()).transpose()
 }
 
-pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<Blob>> {
+pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<ServerBlob>> {
     let row = sqlx::query_as::<_, BlobRow>("SELECT * FROM blobs WHERE id = ?")
         .bind(id.0.as_bytes().as_slice())
         .fetch_optional(pool)
@@ -79,7 +81,7 @@ pub async fn find_by_id(pool: &SqlitePool, id: BlobId) -> anyhow::Result<Option<
     row.map(|r| r.into_blob()).transpose()
 }
 
-pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<Blob>> {
+pub async fn list_all(pool: &SqlitePool) -> anyhow::Result<Vec<ServerBlob>> {
     let rows = sqlx::query_as::<_, BlobRow>("SELECT * FROM blobs")
         .fetch_all(pool)
         .await?;

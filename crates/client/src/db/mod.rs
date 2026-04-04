@@ -1,5 +1,5 @@
-use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::SqlitePool;
+use sqlx::sqlite::SqlitePoolOptions;
 
 pub mod blobs;
 pub mod nodes;
@@ -15,9 +15,7 @@ pub async fn create_pool(db_path: &str) -> anyhow::Result<SqlitePool> {
     sqlx::query("PRAGMA journal_mode=WAL")
         .execute(&pool)
         .await?;
-    sqlx::query("PRAGMA foreign_keys=ON")
-        .execute(&pool)
-        .await?;
+    sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
 
     Ok(pool)
 }

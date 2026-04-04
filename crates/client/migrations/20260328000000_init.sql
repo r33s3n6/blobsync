@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     op_type INTEGER NOT NULL,   -- 0=create, 1=update, 2=delete, 3=move
     payload TEXT NOT NULL DEFAULT '{}',
     base_version INTEGER,
+    base_seq INTEGER,
     status INTEGER NOT NULL DEFAULT 0,  -- 0=pending, 1=in_progress, 2=done, 3=failed
     retry_count INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL -- Unix 毫秒

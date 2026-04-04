@@ -53,7 +53,7 @@ pub fn spawn_pin_download_loop(
                 continue;
             };
 
-            let unsatisfied = tree.list_pin_unsatisfied(&cache);
+            let unsatisfied = tree.list_pin_unsatisfied(&cache).await;
             state
                 .pending
                 .store(unsatisfied.len() as i64, Ordering::Relaxed);
@@ -125,7 +125,7 @@ pub async fn trigger_pin_download(
     state: &PinDownloadState,
     broadcaster: &Broadcaster,
 ) {
-    let unsatisfied = tree.list_pin_unsatisfied(cache);
+    let unsatisfied = tree.list_pin_unsatisfied(cache).await;
     state
         .pending
         .store(unsatisfied.len() as i64, Ordering::Relaxed);
@@ -189,7 +189,6 @@ async fn download_to_tier(
     tracing::info!(
         blob_id = %blob_id,
         mime = %blob.mime,
-        resampled_status = ?blob.resampled_status,
         target = ?target,
         current = ?current,
         "开始 pin 下载"
@@ -215,7 +214,7 @@ async fn download_to_tier(
         _ => {}
     }
 
-    let tier = cache.content_tier(&blob.content_hash);
+    let tier = cache.content_tier(&blob.content_hash).await;
     let cache_tier = match tier {
         CacheTier::None => BlobCacheTier::Thumbnail, // 不应该到这里，但安全回退
         CacheTier::Resampled => BlobCacheTier::Resampled,

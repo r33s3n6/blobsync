@@ -106,11 +106,19 @@ pub async fn move_node(
         return Err(AppError::BadRequest("cannot move into self".into()));
     }
 
-    let ok = db::nodes::move_node(&state.db, id, req.parent_id).await?;
-    if !ok {
-        return Err(AppError::NotFound);
+    match db::nodes::move_node(&state.db, id, req.parent_id).await? {
+        db::nodes::MoveNodeResult::Moved => Ok(Json(serde_json::json!({ "ok": true }))),
+        db::nodes::MoveNodeResult::NotFound => Err(AppError::NotFound),
+        db::nodes::MoveNodeResult::ParentNotFound => {
+            Err(AppError::BadRequest("parent not found".into()))
+        }
+        db::nodes::MoveNodeResult::ParentNotFolder => {
+            Err(AppError::BadRequest("parent is not a folder".into()))
+        }
+        db::nodes::MoveNodeResult::WouldCycle => {
+            Err(AppError::BadRequest("cannot move into descendant".into()))
+        }
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 pub async fn delete_node(

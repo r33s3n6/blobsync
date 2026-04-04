@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{RwLock, RwLockReadGuard};
 
 /// 本地缓存状态（由文件系统扫描推导）
 #[derive(Debug, Clone, Default)]
@@ -15,20 +15,20 @@ pub struct CacheState {
 }
 
 /// 本地 blob 缓存
-/// 文件系统即真相：启动时扫描三个目录，构建 DashMap。
+/// 文件系统即真相：启动时扫描三个目录，构建内存索引。
 /// 崩溃恢复：重启后重新扫描自动恢复正确状态。
 #[derive(Clone)]
 pub struct BlobCache {
     root: PathBuf,
     /// content_hash → 本地缓存状态
-    states: Arc<DashMap<String, CacheState>>,
+    states: Arc<RwLock<HashMap<String, CacheState>>>,
 }
 
 impl BlobCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            states: Arc::new(DashMap::new()),
+            states: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -78,46 +78,64 @@ impl BlobCache {
         scan_dir_webp(&thumbs_dir, &mut states, |s| s.has_thumbnail = true).await;
 
         let count = states.len();
-        self.states.clear();
-        for (k, v) in states {
-            self.states.insert(k, v);
-        }
+        let mut guard = self.states.write().await;
+        *guard = states;
         tracing::info!("缓存扫描完成，{count} 个 blob");
     }
 
     // ---- 查询 ----
 
-    pub fn get_state(&self, content_hash: &str) -> CacheState {
-        self.states
-            .get(content_hash)
-            .map(|r| r.clone())
-            .unwrap_or_default()
+    pub async fn get_state(&self, content_hash: &str) -> CacheState {
+        let states = self.states.read().await;
+        Self::state_in(&states, content_hash)
     }
 
-    pub fn has_blob(&self, hash: &str) -> bool {
-        self.states
-            .get(hash)
-            .map(|s| s.has_blob)
-            .unwrap_or(false)
+    pub async fn has_blob(&self, hash: &str) -> bool {
+        let states = self.states.read().await;
+        Self::has_blob_in(&states, hash)
     }
 
-    pub fn has_resampled(&self, hash: &str) -> bool {
-        self.states
-            .get(hash)
-            .map(|s| s.has_resampled)
-            .unwrap_or(false)
+    pub async fn has_resampled(&self, hash: &str) -> bool {
+        let states = self.states.read().await;
+        Self::has_resampled_in(&states, hash)
     }
 
-    pub fn has_thumbnail(&self, hash: &str) -> bool {
-        self.states
-            .get(hash)
-            .map(|s| s.has_thumbnail)
-            .unwrap_or(false)
+    pub async fn has_thumbnail(&self, hash: &str) -> bool {
+        let states = self.states.read().await;
+        Self::has_thumbnail_in(&states, hash)
     }
 
     /// 推算 content_tier
-    pub fn content_tier(&self, hash: &str) -> domain::CacheTier {
-        match self.states.get(hash) {
+    pub async fn content_tier(&self, hash: &str) -> domain::CacheTier {
+        let states = self.states.read().await;
+        Self::content_tier_in(&states, hash)
+    }
+
+    pub(crate) async fn read_states(&self) -> RwLockReadGuard<'_, HashMap<String, CacheState>> {
+        self.states.read().await
+    }
+
+    pub(crate) fn state_in(states: &HashMap<String, CacheState>, hash: &str) -> CacheState {
+        states.get(hash).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn has_blob_in(states: &HashMap<String, CacheState>, hash: &str) -> bool {
+        states.get(hash).map(|s| s.has_blob).unwrap_or(false)
+    }
+
+    pub(crate) fn has_resampled_in(states: &HashMap<String, CacheState>, hash: &str) -> bool {
+        states.get(hash).map(|s| s.has_resampled).unwrap_or(false)
+    }
+
+    pub(crate) fn has_thumbnail_in(states: &HashMap<String, CacheState>, hash: &str) -> bool {
+        states.get(hash).map(|s| s.has_thumbnail).unwrap_or(false)
+    }
+
+    pub(crate) fn content_tier_in(
+        states: &HashMap<String, CacheState>,
+        hash: &str,
+    ) -> domain::CacheTier {
+        match states.get(hash) {
             Some(s) if s.has_blob => domain::CacheTier::Full,
             Some(s) if s.has_resampled => domain::CacheTier::Resampled,
             _ => domain::CacheTier::None,
@@ -140,7 +158,7 @@ impl BlobCache {
             f.flush().await?;
         }
 
-        self.mark_has_blob(&hash);
+        self.mark_has_blob(&hash).await;
         Ok((hash, rel))
     }
 
@@ -164,7 +182,7 @@ impl BlobCache {
             f.write_all(data).await?;
             f.flush().await?;
         }
-        self.mark_has_blob(expected_hash);
+        self.mark_has_blob(expected_hash).await;
         Ok(())
     }
 
@@ -173,7 +191,7 @@ impl BlobCache {
         let path = self.thumbs_dir().join(&rel);
 
         if path.exists() {
-            self.mark_has_thumbnail(hash);
+            self.mark_has_thumbnail(hash).await;
             return Ok(Some(rel));
         }
 
@@ -191,7 +209,7 @@ impl BlobCache {
         f.write_all(&thumb_data).await?;
         f.flush().await?;
 
-        self.mark_has_thumbnail(hash);
+        self.mark_has_thumbnail(hash).await;
         Ok(Some(rel))
     }
 
@@ -200,7 +218,7 @@ impl BlobCache {
         let path = self.resampled_dir().join(&rel);
 
         if path.exists() {
-            self.mark_has_resampled(hash);
+            self.mark_has_resampled(hash).await;
             return Ok(Some(rel));
         }
 
@@ -218,7 +236,7 @@ impl BlobCache {
         f.write_all(&resampled_data).await?;
         f.flush().await?;
 
-        self.mark_has_resampled(hash);
+        self.mark_has_resampled(hash).await;
         Ok(Some(rel))
     }
 
@@ -233,7 +251,7 @@ impl BlobCache {
             f.write_all(data).await?;
             f.flush().await?;
         }
-        self.mark_has_thumbnail(hash);
+        self.mark_has_thumbnail(hash).await;
         Ok(rel)
     }
 
@@ -248,7 +266,7 @@ impl BlobCache {
             f.write_all(data).await?;
             f.flush().await?;
         }
-        self.mark_has_resampled(hash);
+        self.mark_has_resampled(hash).await;
         Ok(rel)
     }
 
@@ -261,7 +279,7 @@ impl BlobCache {
         let path = self.thumbs_dir().join(&rel);
 
         if path.exists() {
-            self.mark_has_thumbnail(hash);
+            self.mark_has_thumbnail(hash).await;
             return Ok(Some(rel));
         }
 
@@ -275,7 +293,7 @@ impl BlobCache {
         let mut f = tokio::fs::File::create(&path).await?;
         f.write_all(&data).await?;
         f.flush().await?;
-        self.mark_has_thumbnail(hash);
+        self.mark_has_thumbnail(hash).await;
         Ok(Some(rel))
     }
 
@@ -296,24 +314,30 @@ impl BlobCache {
         Ok(tokio::fs::read(self.thumbs_dir().join(rel)).await?)
     }
 
-    // ---- 内部更新 DashMap ----
+    // ---- 内部更新缓存索引 ----
 
-    fn mark_has_blob(&self, hash: &str) {
+    async fn mark_has_blob(&self, hash: &str) {
         self.states
+            .write()
+            .await
             .entry(hash.to_string())
             .or_default()
             .has_blob = true;
     }
 
-    fn mark_has_resampled(&self, hash: &str) {
+    async fn mark_has_resampled(&self, hash: &str) {
         self.states
+            .write()
+            .await
             .entry(hash.to_string())
             .or_default()
             .has_resampled = true;
     }
 
-    fn mark_has_thumbnail(&self, hash: &str) {
+    async fn mark_has_thumbnail(&self, hash: &str) {
         self.states
+            .write()
+            .await
             .entry(hash.to_string())
             .or_default()
             .has_thumbnail = true;

@@ -1,38 +1,13 @@
 use axum::extract::State;
 use axum::Json;
-use domain::{Node, NodeId};
-use serde::{Deserialize, Serialize};
+use domain::{
+    MoveNodePayload, Node, NodeMetadataPatch, PushErrorCode, PushOperation, PushOperationPayload,
+    PushRequest, PushResponse, PushResult, PushResultStatus,
+};
 
 use crate::db;
 use crate::error::AppResult;
 use crate::AppState;
-
-#[derive(Debug, Deserialize)]
-pub struct PushOp {
-    pub op_id: String,
-    pub entity_id: String,
-    pub op_type: i32,
-    pub payload: serde_json::Value,
-    pub base_version: Option<i64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PushResult {
-    pub op_id: String,
-    pub ok: bool,
-    pub conflict_version: Option<i64>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PushRequest {
-    pub ops: Vec<PushOp>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PushResponse {
-    pub results: Vec<PushResult>,
-}
 
 pub async fn push_operations(
     State(state): State<AppState>,
@@ -44,141 +19,173 @@ pub async fn push_operations(
         let result = apply_op(&state, &op).await;
         match result {
             Ok(r) => results.push(r),
-            Err(e) => results.push(PushResult {
-                op_id: op.op_id,
-                ok: false,
-                conflict_version: None,
-                error: Some(format!("{e:#}")),
-            }),
+            Err(e) => results.push(rejected_result(&op.op_id, None, Some(format!("{e:#}")))),
         }
     }
 
     Ok(Json(PushResponse { results }))
 }
 
-async fn apply_op(state: &AppState, op: &PushOp) -> anyhow::Result<PushResult> {
-    let node_id: NodeId = op
-        .entity_id
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid entity_id"))?;
+async fn apply_op(state: &AppState, op: &PushOperation) -> anyhow::Result<PushResult> {
+    match &op.payload {
+        PushOperationPayload::Create(node) => apply_create(state, op, node).await,
+        PushOperationPayload::UpdateMetadata(patch) => {
+            apply_update(state, op, patch, op.base_version).await
+        }
+        PushOperationPayload::Delete => apply_delete(state, op).await,
+        PushOperationPayload::Move(payload) => apply_move(state, op, payload).await,
+    }
+}
 
-    match op.op_type {
-        0 => apply_create(state, &op.op_id, node_id, &op.payload).await,
-        1 => apply_update(state, &op.op_id, node_id, &op.payload, op.base_version).await,
-        2 => apply_delete(state, &op.op_id, node_id).await,
-        3 => apply_move(state, &op.op_id, node_id, &op.payload).await,
-        _ => Ok(PushResult {
-            op_id: op.op_id.clone(),
-            ok: false,
-            conflict_version: None,
-            error: Some("unknown op_type".into()),
-        }),
+fn applied_result(op_id: &str) -> PushResult {
+    PushResult {
+        op_id: op_id.to_string(),
+        status: PushResultStatus::Applied,
+        conflict_version: None,
+        error_code: None,
+        error: None,
+    }
+}
+
+fn conflict_result(op_id: &str, conflict_version: i64) -> PushResult {
+    PushResult {
+        op_id: op_id.to_string(),
+        status: PushResultStatus::Conflict,
+        conflict_version: Some(conflict_version),
+        error_code: None,
+        error: Some("version conflict".into()),
+    }
+}
+
+fn rejected_result(
+    op_id: &str,
+    error_code: Option<PushErrorCode>,
+    error: Option<String>,
+) -> PushResult {
+    PushResult {
+        op_id: op_id.to_string(),
+        status: PushResultStatus::Rejected,
+        conflict_version: None,
+        error_code,
+        error,
     }
 }
 
 async fn apply_create(
     state: &AppState,
-    op_id: &str,
-    node_id: NodeId,
-    payload: &serde_json::Value,
+    op: &PushOperation,
+    node: &Node,
 ) -> anyhow::Result<PushResult> {
     // 幂等
-    if db::nodes::get_by_id(&state.db, node_id).await?.is_some() {
-        return Ok(PushResult {
-            op_id: op_id.to_string(),
-            ok: true,
-            conflict_version: None,
-            error: None,
-        });
+    if db::nodes::get_by_id(&state.db, op.node_id).await?.is_some() {
+        return Ok(applied_result(&op.op_id));
     }
 
-    let node: Node =
-        serde_json::from_value(payload.clone()).map_err(|e| anyhow::anyhow!("bad payload: {e}"))?;
+    if node.id != op.node_id {
+        anyhow::bail!("create payload 的 node_id 与请求不一致");
+    }
     db::nodes::insert(&state.db, &node).await?;
 
-    Ok(PushResult {
-        op_id: op_id.to_string(),
-        ok: true,
-        conflict_version: None,
-        error: None,
-    })
+    Ok(applied_result(&op.op_id))
 }
 
 async fn apply_update(
     state: &AppState,
-    op_id: &str,
-    node_id: NodeId,
-    payload: &serde_json::Value,
+    op: &PushOperation,
+    patch: &NodeMetadataPatch,
     base_version: Option<i64>,
 ) -> anyhow::Result<PushResult> {
-    let current = match db::nodes::get_by_id(&state.db, node_id).await? {
+    let current = match db::nodes::get_by_id(&state.db, op.node_id).await? {
         Some(n) => n,
         None => {
-            return Ok(PushResult {
-                op_id: op_id.to_string(),
-                ok: false,
-                conflict_version: None,
-                error: Some("node not found".into()),
-            })
+            return Ok(rejected_result(
+                &op.op_id,
+                Some(PushErrorCode::NodeNotFound),
+                Some("node not found".into()),
+            ));
         }
     };
 
     if let Some(base) = base_version {
         if current.version != base {
-            return Ok(PushResult {
-                op_id: op_id.to_string(),
-                ok: false,
-                conflict_version: Some(current.version),
-                error: Some("version conflict".into()),
-            });
+            return Ok(conflict_result(&op.op_id, current.version));
         }
     }
 
-    let update: db::nodes::NodeUpdate = serde_json::from_value(payload.clone())
-        .map_err(|e| anyhow::anyhow!("bad update payload: {e}"))?;
-    db::nodes::update_metadata(&state.db, node_id, &update).await?;
+    db::nodes::update_metadata(&state.db, op.node_id, patch).await?;
 
-    Ok(PushResult {
-        op_id: op_id.to_string(),
-        ok: true,
-        conflict_version: None,
-        error: None,
-    })
+    Ok(applied_result(&op.op_id))
 }
 
-async fn apply_delete(
-    state: &AppState,
-    op_id: &str,
-    node_id: NodeId,
-) -> anyhow::Result<PushResult> {
-    db::nodes::soft_delete(&state.db, node_id).await?;
-    Ok(PushResult {
-        op_id: op_id.to_string(),
-        ok: true,
-        conflict_version: None,
-        error: None,
-    })
+async fn apply_delete(state: &AppState, op: &PushOperation) -> anyhow::Result<PushResult> {
+    let current = match db::nodes::get_by_id_including_deleted(&state.db, op.node_id).await? {
+        Some(node) => node,
+        None => {
+            return Ok(rejected_result(
+                &op.op_id,
+                Some(PushErrorCode::NodeNotFound),
+                Some("node not found".into()),
+            ));
+        }
+    };
+
+    if current.deleted {
+        return Ok(applied_result(&op.op_id));
+    }
+
+    if let Some(base_seq) = op.base_seq {
+        if db::nodes::subtree_changed_since(&state.db, op.node_id, base_seq).await? {
+            return Ok(conflict_result(&op.op_id, current.version));
+        }
+    }
+
+    db::nodes::soft_delete(&state.db, op.node_id).await?;
+    Ok(applied_result(&op.op_id))
 }
 
 async fn apply_move(
     state: &AppState,
-    op_id: &str,
-    node_id: NodeId,
-    payload: &serde_json::Value,
+    op: &PushOperation,
+    payload: &MoveNodePayload,
 ) -> anyhow::Result<PushResult> {
-    let new_parent: Option<NodeId> = payload
-        .get("new_parent_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.parse())
-        .transpose()
-        .map_err(|_| anyhow::anyhow!("bad new_parent_id"))?;
+    let current = match db::nodes::get_by_id(&state.db, op.node_id).await? {
+        Some(node) => node,
+        None => {
+            return Ok(rejected_result(
+                &op.op_id,
+                Some(PushErrorCode::NodeNotFound),
+                Some("node not found".into()),
+            ));
+        }
+    };
 
-    db::nodes::move_node(&state.db, node_id, new_parent).await?;
+    if let Some(base_seq) = op.base_seq {
+        if db::nodes::subtree_changed_since(&state.db, op.node_id, base_seq).await? {
+            return Ok(conflict_result(&op.op_id, current.version));
+        }
+    }
 
-    Ok(PushResult {
-        op_id: op_id.to_string(),
-        ok: true,
-        conflict_version: None,
-        error: None,
-    })
+    match db::nodes::move_node(&state.db, op.node_id, payload.new_parent_id).await? {
+        db::nodes::MoveNodeResult::Moved => Ok(applied_result(&op.op_id)),
+        db::nodes::MoveNodeResult::NotFound => Ok(rejected_result(
+            &op.op_id,
+            Some(PushErrorCode::NodeNotFound),
+            Some("node not found".into()),
+        )),
+        db::nodes::MoveNodeResult::ParentNotFound => Ok(rejected_result(
+            &op.op_id,
+            Some(PushErrorCode::ParentNotFound),
+            Some("parent not found".into()),
+        )),
+        db::nodes::MoveNodeResult::ParentNotFolder => Ok(rejected_result(
+            &op.op_id,
+            Some(PushErrorCode::ParentNotFolder),
+            Some("parent is not a folder".into()),
+        )),
+        db::nodes::MoveNodeResult::WouldCycle => Ok(rejected_result(
+            &op.op_id,
+            Some(PushErrorCode::WouldCycle),
+            Some("cannot move into descendant".into()),
+        )),
+    }
 }

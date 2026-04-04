@@ -113,15 +113,9 @@ async fn test_import_update_then_sync() {
         .await
         .unwrap()
         .unwrap();
-    client::db::ops::add(
-        &env.client_pool,
-        &node_id.to_string(),
-        1,
-        &serde_json::to_string(&updated.node).unwrap(),
-        Some(1),
-    )
-    .await
-    .unwrap();
+    client::pending::enqueue_update(&env.client_pool, node_id, &upd, updated.node.version - 1)
+        .await
+        .unwrap();
 
     let summary = client::sync::full_sync(
         &env.client_pool,

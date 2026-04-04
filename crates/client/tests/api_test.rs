@@ -880,6 +880,41 @@ async fn test_move_node_to_itself_returns_400() {
 }
 
 #[tokio::test]
+async fn test_move_node_into_descendant_returns_400() {
+    let env = setup_api().await;
+    let (_, parent) = call(
+        env.app.clone(),
+        post_req(
+            "/api/nodes",
+            json!({ "name": "Parent", "node_type": "Folder", "parent_id": null }),
+        ),
+    )
+    .await;
+    let parent_id = parent["id"].as_str().unwrap();
+
+    let (_, child) = call(
+        env.app.clone(),
+        post_req(
+            "/api/nodes",
+            json!({ "name": "Child", "node_type": "Folder", "parent_id": parent_id }),
+        ),
+    )
+    .await;
+    let child_id = child["id"].as_str().unwrap();
+
+    let (status, body) = call(
+        env.app,
+        post_req(
+            &format!("/api/nodes/{}/move", parent_id),
+            json!({ "new_parent_id": child_id }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("后代"));
+}
+
+#[tokio::test]
 async fn test_update_nonexistent_node_returns_404() {
     let env = setup_api().await;
     let fake_id = domain::NodeId::new().to_string();

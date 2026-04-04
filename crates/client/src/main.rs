@@ -26,8 +26,10 @@ async fn main() -> anyhow::Result<()> {
     // 从数据库加载内存树
     let node_tree = tree::NodeTree::new();
     let all_nodes = db::nodes::list_all(&pool).await.unwrap_or_default();
-    let blob_infos = db::blobs::list_all_for_tree(&pool).await.unwrap_or_default();
-    node_tree.load(all_nodes, blob_infos);
+    let blob_infos = db::blobs::list_all_for_tree(&pool)
+        .await
+        .unwrap_or_default();
+    node_tree.load(all_nodes, blob_infos).await;
     tracing::info!("内存树加载完成");
 
     let pin_state = pin_download::PinDownloadState::new();

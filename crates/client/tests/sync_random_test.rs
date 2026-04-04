@@ -82,12 +82,20 @@ async fn test_random_sync_server_only() {
     let c1 = create_client().await;
 
     client::sync::bootstrap(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
     client::sync::bootstrap(
-        &c1.pool, &c1.cache, &c1.tree, &env.server_url, &c1.broadcaster,
+        &c1.pool,
+        &c1.cache,
+        &c1.tree,
+        &env.server_url,
+        &c1.broadcaster,
     )
     .await
     .unwrap();
@@ -108,12 +116,20 @@ async fn test_random_sync_server_only() {
     }
 
     client::sync::full_sync(
-        &c0.pool, &c0.cache, &c0.tree, &env.server_url, &c0.broadcaster,
+        &c0.pool,
+        &c0.cache,
+        &c0.tree,
+        &env.server_url,
+        &c0.broadcaster,
     )
     .await
     .unwrap();
     client::sync::full_sync(
-        &c1.pool, &c1.cache, &c1.tree, &env.server_url, &c1.broadcaster,
+        &c1.pool,
+        &c1.cache,
+        &c1.tree,
+        &env.server_url,
+        &c1.broadcaster,
     )
     .await
     .unwrap();

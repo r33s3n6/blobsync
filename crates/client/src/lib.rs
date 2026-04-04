@@ -1,9 +1,12 @@
 pub mod api;
 pub mod cache;
+mod conflict;
 pub mod db;
 pub mod error;
 pub mod import;
+pub mod pending;
 pub mod pin_download;
+pub mod services;
 pub mod sync;
 pub mod tree;
 pub mod ws;

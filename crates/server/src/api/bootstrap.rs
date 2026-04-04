@@ -1,6 +1,6 @@
 use axum::extract::{Query, State};
 use axum::Json;
-use domain::{Blob, Node};
+use domain::{BlobFact, Node};
 use serde::{Deserialize, Serialize};
 
 use crate::db;
@@ -10,13 +10,17 @@ use crate::AppState;
 #[derive(Serialize)]
 pub struct BootstrapResponse {
     pub nodes: Vec<Node>,
-    pub blobs: Vec<Blob>,
+    pub blobs: Vec<BlobFact>,
     pub latest_seq: i64,
 }
 
 pub async fn bootstrap_tree(State(state): State<AppState>) -> AppResult<Json<BootstrapResponse>> {
     let nodes = db::nodes::list_all_active(&state.db).await?;
-    let blobs = db::blobs::list_all(&state.db).await?;
+    let blobs = db::blobs::list_all(&state.db)
+        .await?
+        .iter()
+        .map(BlobFact::from)
+        .collect();
     let latest_seq = db::nodes::latest_seq(&state.db).await?;
     Ok(Json(BootstrapResponse {
         nodes,
@@ -47,7 +51,7 @@ pub struct ChangesResponse {
     pub global_latest_seq: i64,
     pub has_more: bool,
     /// 本批次变更中涉及的新 blob 元数据
-    pub blobs: Vec<Blob>,
+    pub blobs: Vec<BlobFact>,
 }
 
 pub async fn changes_since(
@@ -80,7 +84,7 @@ pub async fn changes_since(
     let mut blobs = Vec::with_capacity(blob_ids.len());
     for bid in blob_ids {
         if let Some(blob) = db::blobs::find_by_id(&state.db, bid).await? {
-            blobs.push(blob);
+            blobs.push(BlobFact::from(&blob));
         }
     }
 

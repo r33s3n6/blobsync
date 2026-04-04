@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use domain::{BlobId, Node, NodeId, NodeType, SortOrder};
+use domain::{BlobId, Node, NodeChangeKind, NodeId, NodeMetadataPatch, NodeType, SortOrder};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -20,10 +20,19 @@ fn ts_from(millis: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(millis).unwrap_or_else(|| Utc::now())
 }
 
-const CHANGE_CREATE: i32 = 0;
-const CHANGE_UPDATE: i32 = 1;
-const CHANGE_DELETE: i32 = 2;
-const CHANGE_MOVE: i32 = 3;
+const CHANGE_CREATE: i32 = NodeChangeKind::Create as i32;
+const CHANGE_UPDATE: i32 = NodeChangeKind::Update as i32;
+const CHANGE_DELETE: i32 = NodeChangeKind::Delete as i32;
+const CHANGE_MOVE: i32 = NodeChangeKind::Move as i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveNodeResult {
+    Moved,
+    NotFound,
+    ParentNotFound,
+    ParentNotFolder,
+    WouldCycle,
+}
 
 async fn log_change(
     pool: &SqlitePool,
@@ -163,14 +172,7 @@ pub async fn insert(pool: &SqlitePool, node: &Node) -> anyhow::Result<()> {
 
 // ---- 更新 ----
 
-#[derive(serde::Deserialize)]
-pub struct NodeUpdate {
-    pub name: Option<String>,
-    pub sort_order: Option<SortOrder>,
-    pub remark: Option<String>,
-    pub tags: Option<Vec<String>>,
-    pub rating: Option<i32>,
-}
+pub type NodeUpdate = NodeMetadataPatch;
 
 pub async fn update_metadata(
     pool: &SqlitePool,
@@ -185,17 +187,15 @@ pub async fn update_metadata(
     let now = ts_millis(Utc::now());
     let name = update.name.as_deref().unwrap_or(&current.name);
     let sort_order = update.sort_order.unwrap_or(current.sort_order) as i32;
-    let remark: Option<&str> = if update.remark.is_some() {
-        update.remark.as_deref()
-    } else {
-        current.remark.as_deref()
+    let remark = match &update.remark {
+        Some(r) => r.as_deref(),
+        None => current.remark.as_deref(),
     };
     let tags = update.tags.as_ref().unwrap_or(&current.tags);
     let tags_json = serde_json::to_string(tags)?;
-    let rating = if update.rating.is_some() {
-        update.rating
-    } else {
-        current.rating
+    let rating = match &update.rating {
+        Some(r) => *r,
+        None => current.rating,
     };
 
     sqlx::query(
@@ -220,14 +220,80 @@ pub async fn update_metadata(
     get_by_id(pool, id).await
 }
 
+async fn would_create_cycle(
+    pool: &SqlitePool,
+    node_id: NodeId,
+    new_parent_id: NodeId,
+) -> anyhow::Result<bool> {
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "WITH RECURSIVE ancestors(id) AS (
+             SELECT id FROM nodes WHERE id = ? AND deleted = 0
+             UNION ALL
+             SELECT n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.id
+             WHERE n.parent_id IS NOT NULL
+         )
+         SELECT id FROM ancestors WHERE id IS NOT NULL",
+    )
+    .bind(new_parent_id.0.as_bytes().as_slice())
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .any(|(id_bytes,)| uuid_from_blob(id_bytes).map(NodeId).ok() == Some(node_id)))
+}
+
+pub async fn subtree_changed_since(
+    pool: &SqlitePool,
+    id: NodeId,
+    since_seq: i64,
+) -> anyhow::Result<bool> {
+    let row: (i64,) = sqlx::query_as(
+        "WITH RECURSIVE subtree(id) AS (
+             SELECT id FROM nodes WHERE id = ? AND deleted = 0
+             UNION ALL
+             SELECT n.id FROM nodes n JOIN subtree s ON n.parent_id = s.id WHERE n.deleted = 0
+         )
+         SELECT COUNT(*)
+         FROM change_log cl
+         JOIN subtree s ON cl.node_id = s.id
+         WHERE cl.seq > ?",
+    )
+    .bind(id.0.as_bytes().as_slice())
+    .bind(since_seq)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0 > 0)
+}
+
 pub async fn move_node(
     pool: &SqlitePool,
     id: NodeId,
     new_parent_id: Option<NodeId>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<MoveNodeResult> {
+    let Some(current) = get_by_id(pool, id).await? else {
+        return Ok(MoveNodeResult::NotFound);
+    };
+
+    if let Some(parent_id) = new_parent_id {
+        let Some(parent) = get_by_id(pool, parent_id).await? else {
+            return Ok(MoveNodeResult::ParentNotFound);
+        };
+        if parent.node_type != NodeType::Folder {
+            return Ok(MoveNodeResult::ParentNotFolder);
+        }
+        if parent_id == id || would_create_cycle(pool, id, parent_id).await? {
+            return Ok(MoveNodeResult::WouldCycle);
+        }
+    }
+
+    if current.parent_id == new_parent_id {
+        return Ok(MoveNodeResult::Moved);
+    }
+
     let now = ts_millis(Utc::now());
     let parent_bytes: Option<Vec<u8>> = new_parent_id.map(|p| p.0.into_bytes().to_vec());
-    let result = sqlx::query(
+    sqlx::query(
         "UPDATE nodes SET parent_id = ?, version = version + 1, updated_at = ? \
          WHERE id = ? AND deleted = 0",
     )
@@ -237,13 +303,10 @@ pub async fn move_node(
     .execute(pool)
     .await?;
 
-    let moved = result.rows_affected() > 0;
-    if moved {
-        if let Some(node) = get_by_id(pool, id).await? {
-            log_change(pool, id, CHANGE_MOVE, node.version).await?;
-        }
+    if let Some(node) = get_by_id(pool, id).await? {
+        log_change(pool, id, CHANGE_MOVE, node.version).await?;
     }
-    Ok(moved)
+    Ok(MoveNodeResult::Moved)
 }
 
 pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<bool> {

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use domain::{BlobId, CacheTier, Node, NodeId, NodeType, SortOrder, SyncStatus};
+use domain::{BlobId, CacheTier, Node, NodeId, NodeMetadataPatch, NodeType, SortOrder, SyncStatus};
 use serde::Serialize;
 use sqlx::SqlitePool;
 use uuid::Uuid;
@@ -113,13 +113,23 @@ pub async fn get_by_id(pool: &SqlitePool, id: NodeId) -> anyhow::Result<Option<C
     row.map(|r| r.into_client_node()).transpose()
 }
 
-pub async fn insert(pool: &SqlitePool, node: &Node, sync_status: SyncStatus) -> anyhow::Result<()> {
-    let pin_level = if node.blob_id.is_some() && sync_status == SyncStatus::LocalOnly {
-        CacheTier::Full as i32
-    } else {
-        CacheTier::None as i32
-    };
+pub async fn get_by_id_including_deleted(
+    pool: &SqlitePool,
+    id: NodeId,
+) -> anyhow::Result<Option<ClientNode>> {
+    let row = sqlx::query_as::<_, ClientNodeRow>("SELECT * FROM nodes WHERE id = ?")
+        .bind(id.0.as_bytes().as_slice())
+        .fetch_optional(pool)
+        .await?;
+    row.map(|r| r.into_client_node()).transpose()
+}
 
+async fn insert_with_pin_level(
+    pool: &SqlitePool,
+    node: &Node,
+    sync_status: SyncStatus,
+    pin_level: CacheTier,
+) -> anyhow::Result<()> {
     let parent_bytes: Option<Vec<u8>> = node.parent_id.map(|p| p.0.into_bytes().to_vec());
     let blob_bytes: Option<Vec<u8>> = node.blob_id.map(|b| b.0.into_bytes().to_vec());
 
@@ -142,19 +152,27 @@ pub async fn insert(pool: &SqlitePool, node: &Node, sync_status: SyncStatus) -> 
     .bind(ts_millis(node.created_at))
     .bind(ts_millis(node.updated_at))
     .bind(sync_status as i32)
-    .bind(pin_level)
+    .bind(pin_level as i32)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-pub struct NodeUpdate {
-    pub name: Option<String>,
-    pub remark: Option<Option<String>>,
-    pub tags: Option<Vec<String>>,
-    pub rating: Option<Option<i32>>,
-    pub sort_order: Option<SortOrder>,
+pub async fn insert(pool: &SqlitePool, node: &Node, sync_status: SyncStatus) -> anyhow::Result<()> {
+    let pin_level = if node.blob_id.is_some() && sync_status == SyncStatus::LocalOnly {
+        CacheTier::Full
+    } else {
+        CacheTier::None
+    };
+
+    insert_with_pin_level(pool, node, sync_status, pin_level).await
 }
+
+pub async fn insert_conflict_copy(pool: &SqlitePool, node: &Node) -> anyhow::Result<()> {
+    insert_with_pin_level(pool, node, SyncStatus::ConflictLocal, CacheTier::None).await
+}
+
+pub type NodeUpdate = NodeMetadataPatch;
 
 pub async fn update_metadata(
     pool: &SqlitePool,
@@ -188,7 +206,9 @@ pub async fn update_metadata(
     let sort_order = upd.sort_order.map(|s| s as i32).unwrap_or(row.sort_order);
     let now = ts_millis(Utc::now());
     let new_version = row.version + 1;
-    let new_sync = if mark_modified && row.sync_status != SyncStatus::LocalOnly as i32 {
+    let new_sync = if row.sync_status == SyncStatus::ConflictLocal as i32 {
+        row.sync_status
+    } else if mark_modified && row.sync_status != SyncStatus::LocalOnly as i32 {
         SyncStatus::Modified as i32
     } else {
         row.sync_status
@@ -222,7 +242,11 @@ pub async fn move_node(
     let parent_bytes: Option<Vec<u8>> = new_parent.map(|p| p.0.into_bytes().to_vec());
     sqlx::query(
         "UPDATE nodes SET parent_id = ?, updated_at = ?,
-         sync_status = CASE WHEN sync_status = 1 THEN 1 ELSE 2 END
+         sync_status = CASE
+             WHEN sync_status = 1 THEN 1
+             WHEN sync_status = 4 THEN 4
+             ELSE 2
+         END
          WHERE id = ? AND deleted = 0",
     )
     .bind(parent_bytes.as_deref())
@@ -242,7 +266,11 @@ pub async fn soft_delete(pool: &SqlitePool, id: NodeId) -> anyhow::Result<u64> {
              SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id
          )
          UPDATE nodes SET deleted = 1, updated_at = ?,
-           sync_status = CASE WHEN sync_status = 1 THEN 1 ELSE 3 END
+                     sync_status = CASE
+                             WHEN sync_status = 1 THEN 1
+                             WHEN sync_status = 4 THEN 4
+                             ELSE 3
+                     END
          WHERE id IN (SELECT id FROM tree) AND deleted = 0",
     )
     .bind(id.0.as_bytes().as_slice())
@@ -287,6 +315,24 @@ pub async fn search(pool: &SqlitePool, filter: &SearchFilter) -> anyhow::Result<
         query = query.bind(b);
     }
     let rows = query.fetch_all(pool).await?;
+    rows.into_iter().map(|r| r.into_client_node()).collect()
+}
+
+pub async fn list_subtree_including_deleted(
+    pool: &SqlitePool,
+    id: NodeId,
+) -> anyhow::Result<Vec<ClientNode>> {
+    let rows = sqlx::query_as::<_, ClientNodeRow>(
+        "WITH RECURSIVE tree AS (
+             SELECT * FROM nodes WHERE id = ?
+             UNION ALL
+             SELECT n.* FROM nodes n JOIN tree t ON n.parent_id = t.id
+         )
+         SELECT * FROM tree",
+    )
+    .bind(id.0.as_bytes().as_slice())
+    .fetch_all(pool)
+    .await?;
     rows.into_iter().map(|r| r.into_client_node()).collect()
 }
 
@@ -363,5 +409,36 @@ pub async fn set_sync_status(pool: &SqlitePool, id: NodeId) -> anyhow::Result<()
         .bind(id.0.as_bytes().as_slice())
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+pub async fn set_sync_status_including_deleted(
+    pool: &SqlitePool,
+    id: NodeId,
+    status: SyncStatus,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE nodes SET sync_status = ? WHERE id = ?")
+        .bind(status as i32)
+        .bind(id.0.as_bytes().as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_subtree_synced_including_deleted(
+    pool: &SqlitePool,
+    id: NodeId,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "WITH RECURSIVE tree AS (
+             SELECT id FROM nodes WHERE id = ?
+             UNION ALL
+             SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id
+         )
+         UPDATE nodes SET sync_status = 0 WHERE id IN (SELECT id FROM tree)",
+    )
+    .bind(id.0.as_bytes().as_slice())
+    .execute(pool)
+    .await?;
     Ok(())
 }
